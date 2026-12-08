@@ -108,10 +108,15 @@ class ModelDownloader(private val modelStorage: ModelStorage) {
                         modelId = spec.id,
                         url = spec.downloadUrl(fileSpec.fileName, mirror),
                         targetFile = target,
-                        expectedExactBytes = fileSpec.exactSizeBytes,
+                        expectedExactBytes = if (mirror == DownloadMirror.MODELSCOPE) {
+                            fileSpec.modelScopeSizeBytes ?: fileSpec.exactSizeBytes
+                        } else {
+                            fileSpec.exactSizeBytes
+                        },
                         fileIndex = index + 1,
                         totalFiles = totalFiles,
                         scope = this,
+                        partSuffix = if (spec.kind == AsrEngineKind.QWEN3_ASR) ".${mirror.name}.part" else ".part",
                     )
                 }
                 updateState(spec.id, DownloadState.Completed())
@@ -140,12 +145,13 @@ class ModelDownloader(private val modelStorage: ModelStorage) {
         fileIndex: Int,
         totalFiles: Int,
         scope: CoroutineScope,
+        partSuffix: String = ".part",
     ) {
         val parent = requireNotNull(targetFile.parentFile)
         if (!parent.isDirectory && !parent.mkdirs()) {
             throw IOException("无法创建模型目录: ${parent.name}")
         }
-        val partFile = File(parent, "${targetFile.name}.part")
+        val partFile = File(parent, targetFile.name + partSuffix)
         var existingBytes = if (partFile.isFile) partFile.length() else 0L
 
         if (expectedExactBytes != null && existingBytes == expectedExactBytes) {

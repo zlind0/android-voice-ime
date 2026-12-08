@@ -39,6 +39,7 @@ data class AsrFileSpec(
     val fileName: String,
     val approxSizeBytes: Long,
     val exactSizeBytes: Long? = null,
+    val modelScopeSizeBytes: Long? = null,
 ) {
     fun matchesSize(bytes: Long): Boolean = bytes > 0 && (exactSizeBytes == null || exactSizeBytes == bytes)
 }
@@ -186,7 +187,66 @@ object ModelCatalog {
             senseVoiceModelFile = "model.int8.onnx",
             tokensFile = "tokens.txt",
         ),
+        qwen3Asr(
+            size = "0.6B",
+            repo = "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
+            revision = "68818b2313fe77bd06f6a7c5068ff3ef59d02b8a",
+            frontendBytes = 44_148_281L,
+            encoderBytes = 182_491_662L,
+            decoderBytes = 755_914_231L,
+            sharedFileSizes = true,
+        ),
+        qwen3Asr(
+            size = "1.7B",
+            repo = "thieunv-asilla/sherpa-onnx-qwen3-asr-1.7B-int8",
+            frontendBytes = 48_080_441L,
+            encoderBytes = 314_222_162L,
+            decoderBytes = 2_037_458_645L,
+            sharedFileSizes = false,
+        ),
     )
+
+    private fun qwen3Asr(
+        size: String,
+        repo: String,
+        revision: String = "main",
+        frontendBytes: Long,
+        encoderBytes: Long,
+        decoderBytes: Long,
+        sharedFileSizes: Boolean,
+    ): AsrModelSpec {
+        val frontend = "conv_frontend.onnx"
+        val encoder = "encoder.int8.onnx"
+        val decoder = "decoder.int8.onnx"
+        val tokenizer = "tokenizer"
+        fun file(name: String, bytes: Long) = AsrFileSpec(
+            fileName = name,
+            approxSizeBytes = bytes,
+            exactSizeBytes = bytes.takeIf { sharedFileSizes },
+            modelScopeSizeBytes = bytes,
+        )
+        return AsrModelSpec(
+            id = "qwen3-asr-${size.lowercase()}-int8",
+            displayName = "Qwen3-ASR $size INT8",
+            kind = AsrEngineKind.QWEN3_ASR,
+            repo = repo,
+            languageSummary = "中英粤等多语言 · 自动识别",
+            files = listOf(
+                file(frontend, frontendBytes),
+                file(encoder, encoderBytes),
+                file(decoder, decoderBytes),
+                file("$tokenizer/vocab.json", 2_776_833L),
+                file("$tokenizer/merges.txt", 1_671_853L),
+                file("$tokenizer/tokenizer_config.json", 12_487L),
+            ),
+            encoderFile = encoder,
+            decoderFile = decoder,
+            convFrontendFile = frontend,
+            tokenizerDir = tokenizer,
+            revision = revision,
+            modelScopeDirectory = "model_$size",
+        )
+    }
 
     fun findLlm(id: String?): LlmModelSpec? = llmModels.firstOrNull { it.id == id }
 
