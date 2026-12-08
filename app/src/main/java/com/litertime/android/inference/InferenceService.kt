@@ -167,6 +167,7 @@ class InferenceService : Service() {
             }
             val origin = extra.optString("origin", "ime")
             val replayOf = extra.optString("replayOf", "")
+            val customPolishSlotIndex = extra.optInt("customPolishSlotIndex", -1)
             val onlineConfigOverride = if (
                 extra.has("onlineBaseUrl") || extra.has("onlineApiKey") || extra.has("onlineModelName")
             ) {
@@ -180,8 +181,22 @@ class InferenceService : Service() {
             }
 
             val settings = settingsStore.getSettings()
-            val effectiveOnlineConfig =
-                onlineConfigOverride ?: settings.onlineConfigFor(voiceMode)
+            // A custom petal resolves its full endpoint (including the unified generation
+            // parameters) from the slot index, not just the three replay-friendly fields.
+            val effectiveOnlineConfig = when {
+                voiceMode == VoiceMode.CUSTOM_POLISH && customPolishSlotIndex >= 0 ->
+                    settings.onlineConfigForCustomSlot(
+                        settings.customPolishSlot(customPolishSlotIndex),
+                    )
+                onlineConfigOverride != null -> onlineConfigOverride
+                else -> settings.onlineConfigFor(voiceMode)
+            }
+            val requestOnlineConfigOverride =
+                if (voiceMode == VoiceMode.CUSTOM_POLISH && customPolishSlotIndex >= 0) {
+                    effectiveOnlineConfig
+                } else {
+                    onlineConfigOverride
+                }
             val modelDisplayName = when (type) {
                 "ASR" -> ModelCatalog.findAsr(id)?.displayName ?: id
                 "LLM" -> ModelCatalog.findLlm(id)?.displayName ?: id
@@ -192,6 +207,7 @@ class InferenceService : Service() {
                 // Screenshot instruction / rebuttal modes always transcribe: their user prompt
                 // is the recognized text itself, so the model never receives raw audio there.
                 val transcriptAsPromptMode = voiceMode.usesTranscriptAsUserPrompt
+                val alwaysTranscribeMode = voiceMode.alwaysTranscribes
                 val transcript = when {
                     type == "ASR" -> null
                     skipTranscription -> {
@@ -200,7 +216,7 @@ class InferenceService : Service() {
                     }
                     type == "ONLINE_LLM" ||
                         (voiceMode != VoiceMode.WHISPER_RAW &&
-                            (settings.voiceCascadeEnabled || transcriptAsPromptMode)) ->
+                            (settings.voiceCascadeEnabled || alwaysTranscribeMode)) ->
                         asrTranscriptOverride
                             ?: transcribeForCascade(
                                 reqId,
@@ -214,6 +230,20 @@ class InferenceService : Service() {
                     else -> null
                 }
                 val cascade = transcript != null
+                // Custom petals are text-only when online: without a transcript there is nothing
+                // for the remote model to polish.
+                if (type == "ONLINE_LLM" &&
+                    voiceMode == VoiceMode.CUSTOM_POLISH &&
+                    transcript.isNullOrBlank()
+                ) {
+                    val message = "未能识别语音内容，请重试"
+                    updateStatus(message)
+                    broadcastError(reqId, message)
+                    runCatching { if (audioFile.exists()) audioFile.delete() }
+                    runCatching { if (imageFile != null && imageFile.exists()) imageFile.delete() }
+                    activeRequestJobs.remove(reqId)
+                    return@launch
+                }
                 val resolvedSystemPrompt = if (type == "ASR") {
                     ""
                 } else {
@@ -242,6 +272,9 @@ class InferenceService : Service() {
                 val resolvedUserPrompt = when {
                     type == "ASR" -> ""
                     transcriptAsUserPrompt -> transcript.orEmpty()
+                    // Direct (non-cascade) custom polish: the audio itself is the user message,
+                    // and all instructions live in the slot's system prompt.
+                    voiceMode == VoiceMode.CUSTOM_POLISH && transcript == null -> ""
                     else -> PromptTemplates.resolveUserPrompt(
                         mode = voiceMode,
                         override = userPromptOverride,
@@ -287,7 +320,7 @@ class InferenceService : Service() {
                                 userPromptIsTranscript = transcriptAsUserPrompt,
                                 systemPrompt = requestSystemPrompt,
                                 userPrompt = requestUserPrompt,
-                                onlineConfigOverride = onlineConfigOverride,
+                                onlineConfigOverride = requestOnlineConfigOverride,
                             ),
                             recorder = recorder,
                         )

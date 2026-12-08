@@ -3,7 +3,7 @@ package com.litertime.android.storage
 enum class DownloadMirror(val displayName: String, val baseUrl: String, val supportsAsr: Boolean) {
     HF_MIRROR("HF 镜像 (hf-mirror.com)", "https://hf-mirror.com", true),
     HUGGING_FACE("Hugging Face", "https://huggingface.co", true),
-    MODELSCOPE("ModelScope (仅 LLM)", "https://modelscope.cn", false);
+    MODELSCOPE("ModelScope", "https://modelscope.cn", false);
 
     companion object {
         fun fromId(value: String?): DownloadMirror =
@@ -14,6 +14,7 @@ enum class DownloadMirror(val displayName: String, val baseUrl: String, val supp
 enum class AsrEngineKind {
     WHISPER,
     SENSE_VOICE,
+    QWEN3_ASR,
 }
 
 data class LlmModelSpec(
@@ -37,7 +38,10 @@ data class LlmModelSpec(
 data class AsrFileSpec(
     val fileName: String,
     val approxSizeBytes: Long,
-)
+    val exactSizeBytes: Long? = null,
+) {
+    fun matchesSize(bytes: Long): Boolean = bytes > 0 && (exactSizeBytes == null || exactSizeBytes == bytes)
+}
 
 data class AsrModelSpec(
     val id: String,
@@ -49,14 +53,23 @@ data class AsrModelSpec(
     val encoderFile: String? = null,
     val decoderFile: String? = null,
     val senseVoiceModelFile: String? = null,
-    val tokensFile: String,
+    val tokensFile: String? = null,
+    val convFrontendFile: String? = null,
+    val tokenizerDir: String? = null,
+    val revision: String = "main",
+    val modelScopeDirectory: String? = null,
 ) {
     val totalApproxBytes: Long
         get() = files.sumOf { it.approxSizeBytes }
 
     fun downloadUrl(fileName: String, mirror: DownloadMirror): String {
+        val modelScopeDir = modelScopeDirectory
+        if (mirror == DownloadMirror.MODELSCOPE && modelScopeDir != null) {
+            val path = if (fileName.startsWith("tokenizer/")) fileName else "$modelScopeDir/$fileName"
+            return "${mirror.baseUrl}/models/zengshuishui/Qwen3-ASR-onnx/resolve/master/$path"
+        }
         val effectiveMirror = if (mirror.supportsAsr) mirror else DownloadMirror.HF_MIRROR
-        return "${effectiveMirror.baseUrl}/$repo/resolve/main/$fileName?download=true"
+        return "${effectiveMirror.baseUrl}/$repo/resolve/$revision/$fileName?download=true"
     }
 }
 

@@ -4,6 +4,7 @@ import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineQwen3AsrModelConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import com.litertime.android.audio.WavEncoder
@@ -23,7 +24,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Offline ASR backend backed by sherpa-onnx (Whisper / SenseVoice).
+ * Offline ASR backend backed by sherpa-onnx (Whisper / SenseVoice / Qwen3-ASR).
  * Splits decoded output by natural punctuation/whitespace clauses and streams via [GenerationEvent.Token]
  * without artificial sleep delays.
  */
@@ -54,7 +55,7 @@ class SherpaAsrBackend(
                 throw IllegalStateException("ASR 模型 ${spec.displayName} 尚未下载")
             }
 
-            val language = settingsStore.getSettings().whisperLanguage
+            val language = if (spec.kind == AsrEngineKind.QWEN3_ASR) "" else settingsStore.getSettings().whisperLanguage
             if (recognizer != null && loadedModelId == spec.id && loadedLanguage == language) {
                 return
             }
@@ -63,11 +64,10 @@ class SherpaAsrBackend(
             onStatus("正在加载 ${spec.displayName}...")
 
             val dir = modelStorage.asrModelDir(spec.id)
-            val tokensPath = File(dir, spec.tokensFile).absolutePath
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
 
             val modelConfig = OfflineModelConfig().apply {
-                tokens = tokensPath
+                tokens = spec.tokensFile?.let { File(dir, it).absolutePath }.orEmpty()
                 numThreads = threads
                 provider = "cpu"
                 debug = false
@@ -89,6 +89,14 @@ class SherpaAsrBackend(
                             this.language = language.ifBlank { "auto" }
                             useInverseTextNormalization = true
                         }
+                    }
+                    AsrEngineKind.QWEN3_ASR -> {
+                        qwen3Asr = OfflineQwen3AsrModelConfig(
+                            convFrontend = File(dir, requireNotNull(spec.convFrontendFile)).absolutePath,
+                            encoder = File(dir, requireNotNull(spec.encoderFile)).absolutePath,
+                            decoder = File(dir, requireNotNull(spec.decoderFile)).absolutePath,
+                            tokenizer = File(dir, requireNotNull(spec.tokenizerDir)).absolutePath,
+                        )
                     }
                 }
             }
@@ -116,7 +124,7 @@ class SherpaAsrBackend(
                 trySend(GenerationEvent.Status(status))
             }
         } catch (t: Throwable) {
-            send(GenerationEvent.Error(t.message ?: "加载 Whisper 模型失败"))
+            send(GenerationEvent.Error(t.message ?: "加载语音识别模型失败"))
             return@channelFlow
         }
 
@@ -130,7 +138,7 @@ class SherpaAsrBackend(
             return@channelFlow
         }
 
-        send(GenerationEvent.Status("Whisper 正在识别..."))
+        send(GenerationEvent.Status("正在识别语音..."))
         val wavBytes = request.audioWavFile.readBytes()
         val (samples, sampleRate) = WavEncoder.wavToFloatSamples(wavBytes)
 

@@ -8,6 +8,7 @@ import android.view.View
 import android.widget.FrameLayout
 import com.litertime.android.handwriting.HandwritingPanelView
 import com.litertime.android.ime.traditional.EnglishKeyboardPanelView
+import com.litertime.android.settings.CustomPolishSlot
 import com.litertime.android.settings.ImeSettings
 import com.litertime.android.ui.PastelPalette
 
@@ -95,6 +96,11 @@ class ImeRootContainerView(context: Context) : FrameLayout(context) {
         )
         val maxDp = maxOf(settings.handwritingPanelHeightDp, settings.keyboardHeightDp)
         voiceOverlayView.updateMaxSupportedPanelHeightDp(maxDp)
+        voiceOverlayView.updateCustomPolish(
+            settings.normalizedCustomPolishSlots
+                .take(settings.effectiveCustomPolishCount)
+                .map { CustomPolishSlot.sanitizeName(it.name) },
+        )
         voiceOverlayView.refreshPalette()
         englishKeyboardPanel.applySettings(settings)
         handwritingPanel.applySettings(settings)

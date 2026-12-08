@@ -33,6 +33,7 @@ import com.litertime.android.ime.traditional.EnglishKeyboardPanelView
 import com.litertime.android.inference.InferenceClient
 import com.litertime.android.inference.InferenceStatusState
 import com.litertime.android.inference.StreamListener
+import com.litertime.android.pipeline.PromptTemplates
 import com.litertime.android.pipeline.VoiceMode
 import com.litertime.android.settings.ImeSettingsStore
 import com.litertime.android.storage.ModelCatalog
@@ -455,14 +456,18 @@ class LiteRtImeService : InputMethodService() {
     private fun applyVoiceOverlayState(state: InferenceStatusState) {
         if (!::rootContainer.isInitialized) return
         val settings = settingsStore().getSettings()
+        val customOnlineConfigured = settings.effectiveCustomPolishCount > 0 &&
+            settings.normalizedCustomPolishSlots
+                .take(settings.effectiveCustomPolishCount)
+                .any { it.hasExplicitOnlineModel }
         rootContainer.voiceOverlayView.updateLoadedState(
             isWhisperLoaded = state.asrLoaded,
             isGemmaLoaded = state.llmLoaded,
             isGemmaGpu = state.llmLoadedWithGpu,
             inferencePid = state.inferencePid,
-            isOnlineCloudVisible = settings.onlineLlmPreferred &&
+            isOnlineCloudVisible = (settings.onlineLlmPreferred || customOnlineConfigured) &&
                 NetworkStatus.isOnline(this) &&
-                !state.llmLoaded &&
+                (!state.llmLoaded || customOnlineConfigured) &&
                 !state.onlineFallbackActive,
         )
     }
@@ -554,8 +559,32 @@ class LiteRtImeService : InputMethodService() {
             RadialAction.GEMMA_SCREENSHOT_CORRECTION -> VoiceMode.GEMMA_SCREENSHOT_CORRECTION
             RadialAction.GEMMA_SCREENSHOT_INSTRUCTION -> VoiceMode.GEMMA_SCREENSHOT_INSTRUCTION
             RadialAction.GEMMA_SCREENSHOT_REBUTTAL -> VoiceMode.GEMMA_SCREENSHOT_REBUTTAL
+            RadialAction.CUSTOM_POLISH_1,
+            RadialAction.CUSTOM_POLISH_2,
+            RadialAction.CUSTOM_POLISH_3,
+            RadialAction.CUSTOM_POLISH_4,
+            -> VoiceMode.CUSTOM_POLISH
             RadialAction.CANCEL, RadialAction.NONE -> return
         }
+
+        val customSlotIndex = RadialMenuGeometry.customPolishIndex(action)
+        val customSlot = if (customSlotIndex >= 0 &&
+            customSlotIndex < settings.effectiveCustomPolishCount
+        ) {
+            settings.customPolishSlot(customSlotIndex)
+        } else {
+            null
+        }
+        if (customSlotIndex >= 0 && customSlot == null) {
+            Toast.makeText(this@LiteRtImeService, "该自定义润色花瓣已关闭", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val customOnlineConfig = customSlot?.let { settings.onlineConfigForCustomSlot(it) }
+        val customOnlineUsable = customSlot != null &&
+            customOnlineConfig != null &&
+            customOnlineConfig.isConfigured &&
+            NetworkStatus.isOnline(this) &&
+            (customSlot.hasExplicitOnlineModel || settings.onlineLlmPreferred)
 
         // Rebuttal is the one mode where saying nothing is valid: the model then rebuts the main
         // on-screen claim. Skip ASR for effectively silent audio so Whisper cannot hallucinate a
@@ -578,7 +607,10 @@ class LiteRtImeService : InputMethodService() {
             } else {
                 storage.findFirstInstalledAsrId() ?: settings.activeAsrModelId
             }
-        } else if (onlineUsable) {
+        } else if (customOnlineUsable) {
+            backendType = "ONLINE_LLM"
+            modelId = customOnlineConfig.modelName
+        } else if (customSlot == null && onlineUsable) {
             backendType = "ONLINE_LLM"
             modelId = settings.onlineConfigFor(mode).modelName
         } else {
@@ -586,12 +618,14 @@ class LiteRtImeService : InputMethodService() {
             modelId = resolveLocalLlmModelId()
         }
 
+        val customName = customSlot?.name?.takeIf { it.isNotBlank() } ?: "默认"
         val requestId = UUID.randomUUID().toString()
         commitGuard.startRequest(requestId)
         trailingPeriodStripper.reset()
         rootContainer.voiceOverlayView.updateStatusBanner(
             when {
                 backendType == "ASR" -> "正在识别语音..."
+                customSlot != null -> "正在按「$customName」润色..."
                 mode == VoiceMode.WHISPER_RAW -> "正在识别与纠错..."
                 mode == VoiceMode.GEMMA_SCREENSHOT_REBUTTAL -> "正在思考与反驳..."
                 else -> "正在思考与润色..."
@@ -654,6 +688,21 @@ class LiteRtImeService : InputMethodService() {
                 put("language", settings.whisperLanguage)
                 if (skipTranscription) {
                     put("skipTranscription", true)
+                }
+                if (customSlot != null) {
+                    put("customPolishSlotIndex", customSlotIndex)
+                    put(
+                        "systemPrompt",
+                        customSlot.systemPrompt.ifBlank {
+                            PromptTemplates.SYSTEM_PROMPT_CUSTOM_POLISH
+                        },
+                    )
+                    put("customPolishName", customName)
+                    if (backendType == "ONLINE_LLM" && customOnlineConfig != null) {
+                        put("onlineBaseUrl", customOnlineConfig.baseUrl)
+                        put("onlineApiKey", customOnlineConfig.apiKey)
+                        put("onlineModelName", customOnlineConfig.modelName)
+                    }
                 }
             }.toString()
 

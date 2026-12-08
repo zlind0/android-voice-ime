@@ -10,15 +10,29 @@ enum class VoiceMode {
     GEMMA_SCREENSHOT_CORRECTION,
     GEMMA_SCREENSHOT_INSTRUCTION,
     GEMMA_SCREENSHOT_REBUTTAL,
+
+    /**
+     * A user-defined AI-polish petal. The system prompt comes from the per-slot settings; the
+     * user prompt is the ASR transcript in cascade mode, or the raw audio in direct mode.
+     */
+    CUSTOM_POLISH,
     ;
+
+    /**
+     * Modes that must always transcribe first because their user message *is* the recognized
+     * text (the screenshot instruction / rebuttal modes), even when the voice cascade is off.
+     */
+    val alwaysTranscribes: Boolean
+        get() = this == GEMMA_SCREENSHOT_INSTRUCTION || this == GEMMA_SCREENSHOT_REBUTTAL
 
     /**
      * Modes whose user prompt is exactly the ASR transcript: the model receives the recognized
      * text as the user message, and all instruction-following semantics live in the dedicated
-     * system prompt. They always transcribe first and never feed raw audio to the LLM.
+     * system prompt. [CUSTOM_POLISH] only takes this path when the cascade actually produced a
+     * transcript; without cascade it feeds raw audio to the model.
      */
     val usesTranscriptAsUserPrompt: Boolean
-        get() = this == GEMMA_SCREENSHOT_INSTRUCTION || this == GEMMA_SCREENSHOT_REBUTTAL
+        get() = alwaysTranscribes || this == CUSTOM_POLISH
 }
 
 data class VoiceGenerationRequest(

@@ -101,14 +101,14 @@ class ModelDownloader(private val modelStorage: ModelStorage) {
                 val totalFiles = spec.files.size
                 spec.files.forEachIndexed { index, fileSpec ->
                     val target = File(dir, fileSpec.fileName)
-                    if (target.isFile && target.length() > 0L) {
+                    if (target.isFile && fileSpec.matchesSize(target.length())) {
                         return@forEachIndexed
                     }
                     downloadSingleFile(
                         modelId = spec.id,
                         url = spec.downloadUrl(fileSpec.fileName, mirror),
                         targetFile = target,
-                        expectedExactBytes = null,
+                        expectedExactBytes = fileSpec.exactSizeBytes,
                         fileIndex = index + 1,
                         totalFiles = totalFiles,
                         scope = this,
@@ -141,7 +141,11 @@ class ModelDownloader(private val modelStorage: ModelStorage) {
         totalFiles: Int,
         scope: CoroutineScope,
     ) {
-        val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+        val parent = requireNotNull(targetFile.parentFile)
+        if (!parent.isDirectory && !parent.mkdirs()) {
+            throw IOException("无法创建模型目录: ${parent.name}")
+        }
+        val partFile = File(parent, "${targetFile.name}.part")
         var existingBytes = if (partFile.isFile) partFile.length() else 0L
 
         if (expectedExactBytes != null && existingBytes == expectedExactBytes) {

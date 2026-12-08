@@ -63,4 +63,93 @@ class ImeSettingsStoreTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun roundTripsCustomPolishSlotsAndClampsNamesAndCount() {
+        val dir = Files.createTempDirectory("ime-settings-custom-polish").toFile()
+        try {
+            val store = ImeSettingsStore(dir)
+            assertFalse(store.getSettings().customPolishEnabled)
+            assertEquals(0, store.getSettings().customPolishCount)
+            assertEquals(CustomPolishSlot.MAX_SLOTS, store.getSettings().customPolishSlots.size)
+
+            val slots = listOf(
+                CustomPolishSlot(
+                    name = "摘要",
+                    systemPrompt = "自定义系统提示词",
+                    customModelEnabled = true,
+                    baseUrl = "https://example.com/v1",
+                    apiKey = "sk-test",
+                    modelName = "test-model",
+                ),
+                CustomPolishSlot(name = "一二三四五六七"),
+                CustomPolishSlot(name = "翻译"),
+                CustomPolishSlot(name = "邮件"),
+            )
+            store.saveSettings(
+                ImeSettings(
+                    customPolishEnabled = true,
+                    customPolishCount = 9,
+                    customPolishSlots = slots,
+                ),
+            )
+
+            val reloaded = ImeSettingsStore(dir).getSettings()
+            assertTrue(reloaded.customPolishEnabled)
+            assertEquals(CustomPolishSlot.MAX_SLOTS, reloaded.customPolishCount)
+            assertEquals(4, reloaded.effectiveCustomPolishCount)
+            val first = reloaded.customPolishSlot(0)
+            assertEquals("摘要", first.name)
+            assertEquals("自定义系统提示词", first.systemPrompt)
+            assertEquals("https://example.com/v1", first.baseUrl)
+            assertEquals("sk-test", first.apiKey)
+            assertEquals("test-model", first.modelName)
+            assertTrue(first.customModelEnabled)
+            assertTrue(first.hasExplicitOnlineModel)
+            // Names are truncated to six code points.
+            assertEquals("一二三四五六", reloaded.customPolishSlot(1).name)
+
+            val updated = reloaded.withCustomPolishCount(2)
+                .withCustomPolishSlot(0, first.copy(name = "一二三四五六七八"))
+            assertEquals(2, updated.effectiveCustomPolishCount)
+            assertEquals("一二三四五六", updated.customPolishSlot(0).name)
+            assertEquals(CustomPolishSlot.DEFAULT_NAME, CustomPolishSlot.sanitizeName("   "))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun customSlotOnlineConfigInheritsBlankFieldsFromTheUnifiedConfig() {
+        val settings = ImeSettings(
+            onlineBaseUrl = "https://unified.example/v1",
+            onlineApiKey = "unified-key",
+            onlineModelName = "unified-model",
+            customPolishSlots = listOf(
+                CustomPolishSlot(customModelEnabled = true, modelName = "slot-model"),
+                CustomPolishSlot(
+                    customModelEnabled = true,
+                    baseUrl = "https://slot.example/v1",
+                ),
+                CustomPolishSlot(),
+                CustomPolishSlot(),
+            ),
+        )
+
+        val modelOnly = settings.onlineConfigForCustomSlot(settings.customPolishSlot(0))
+        assertEquals("https://unified.example/v1", modelOnly.baseUrl)
+        assertEquals("unified-key", modelOnly.apiKey)
+        assertEquals("slot-model", modelOnly.modelName)
+        assertTrue(settings.customPolishSlot(0).hasExplicitOnlineModel)
+
+        val endpointOnly = settings.onlineConfigForCustomSlot(settings.customPolishSlot(1))
+        assertEquals("https://slot.example/v1", endpointOnly.baseUrl)
+        assertEquals("unified-model", endpointOnly.modelName)
+        assertTrue(settings.customPolishSlot(1).hasExplicitOnlineModel)
+
+        val inherited = settings.onlineConfigForCustomSlot(settings.customPolishSlot(2))
+        assertEquals("https://unified.example/v1", inherited.baseUrl)
+        assertEquals("unified-model", inherited.modelName)
+        assertFalse(settings.customPolishSlot(2).hasExplicitOnlineModel)
+    }
 }

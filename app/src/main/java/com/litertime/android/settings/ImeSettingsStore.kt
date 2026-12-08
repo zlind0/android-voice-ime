@@ -83,6 +83,41 @@ data class OnlineLlmOverride(
             providerDialect == OnlineProviderDialect.AUTO
 }
 
+/**
+ * One user-defined AI-polish petal. The name is shown in the radial fan and is limited to six
+ * characters; a blank system prompt falls back to [PromptTemplates.SYSTEM_PROMPT_CUSTOM_POLISH].
+ * Blank endpoint fields inherit the unified online configuration.
+ */
+data class CustomPolishSlot(
+    val name: String = DEFAULT_NAME,
+    val systemPrompt: String = "",
+    /** When enabled, this petal uses the endpoint/key/model below instead of the global routing. */
+    val customModelEnabled: Boolean = false,
+    val baseUrl: String = "",
+    val apiKey: String = "",
+    val modelName: String = "",
+) {
+    /** True when this slot should route through an online model configured just for it. */
+    val hasExplicitOnlineModel: Boolean
+        get() = customModelEnabled
+
+    companion object {
+        const val DEFAULT_NAME = "默认"
+        const val MAX_NAME_LENGTH = 6
+        const val MAX_SLOTS = 4
+
+        /** Truncates to at most [MAX_NAME_LENGTH] Unicode code points, preserving blank input. */
+        fun truncateName(raw: String): String {
+            val codePoints = raw.codePoints().toArray()
+            if (codePoints.size <= MAX_NAME_LENGTH) return raw
+            return String(codePoints, 0, MAX_NAME_LENGTH)
+        }
+
+        /** Truncates to at most [MAX_NAME_LENGTH] Unicode code points, falling back to the default. */
+        fun sanitizeName(raw: String): String = truncateName(raw.trim()).ifBlank { DEFAULT_NAME }
+    }
+}
+
 /** Fully resolved OpenAI-compatible endpoint used by both the settings UI and the backend. */
 data class ResolvedOnlineLlmConfig(
     val baseUrl: String,
@@ -148,6 +183,13 @@ data class ImeSettings(
     val onlinePerModeModels: Boolean = false,
     /** Endpoint overrides keyed by [OnlineLlmModelProfile]. Empty values use the unified config. */
     val onlineOverrides: Map<OnlineLlmModelProfile, OnlineLlmOverride> = emptyMap(),
+    /** When enabled, the AI mic grows an outer ring of user-defined polish petals. */
+    val customPolishEnabled: Boolean = false,
+    /** How many custom petals are shown in the outer ring, `0..`[CustomPolishSlot.MAX_SLOTS]. */
+    val customPolishCount: Int = 0,
+    /** Fixed-size slot storage so the settings UI can edit all four even while fewer are shown. */
+    val customPolishSlots: List<CustomPolishSlot> =
+        List(CustomPolishSlot.MAX_SLOTS) { CustomPolishSlot() },
     /** When enabled, every AI request is persisted under `files/ai-request-logs/`. */
     val debugRequestLoggingEnabled: Boolean = false,
     /** When enabled, a sentence-final period in the generated text is dropped before committing. */
@@ -257,12 +299,60 @@ data class ImeSettings(
         return copy(onlineOverrides = updated)
     }
 
+    /** Number of custom petals actually rendered in the outer ring. */
+    val effectiveCustomPolishCount: Int
+        get() = if (!customPolishEnabled) {
+            0
+        } else {
+            customPolishCount.coerceIn(0, CustomPolishSlot.MAX_SLOTS)
+        }
+
+    /** The four slot definitions, always padded to [CustomPolishSlot.MAX_SLOTS]. */
+    val normalizedCustomPolishSlots: List<CustomPolishSlot>
+        get() = List(CustomPolishSlot.MAX_SLOTS) { index ->
+            customPolishSlots.getOrNull(index) ?: CustomPolishSlot()
+        }
+
+    fun customPolishSlot(index: Int): CustomPolishSlot =
+        normalizedCustomPolishSlots[index.coerceIn(0, CustomPolishSlot.MAX_SLOTS - 1)]
+
+    fun withCustomPolishSlot(index: Int, slot: CustomPolishSlot): ImeSettings {
+        if (index !in 0 until CustomPolishSlot.MAX_SLOTS) return this
+        val updated = normalizedCustomPolishSlots.toMutableList()
+        updated[index] = slot.copy(name = CustomPolishSlot.truncateName(slot.name))
+        return copy(customPolishSlots = updated)
+    }
+
+    fun withCustomPolishCount(count: Int): ImeSettings =
+        copy(customPolishCount = count.coerceIn(0, CustomPolishSlot.MAX_SLOTS))
+
+    /** Resolved endpoint for one custom slot: explicit fields first, then the unified config. */
+    fun onlineConfigForCustomSlot(slot: CustomPolishSlot): ResolvedOnlineLlmConfig {
+        val unified = onlineUnifiedConfig
+        val explicitBaseUrl = slot.baseUrl.trim()
+        return unified.copy(
+            baseUrl = explicitBaseUrl.ifBlank { unified.baseUrl },
+            apiKey = slot.apiKey.trim().ifBlank { unified.apiKey },
+            modelName = slot.modelName.trim().ifBlank { unified.modelName },
+            // A slot may point at a different host, so let the wire format re-detect itself
+            // instead of inheriting the unified provider's thinking dialect.
+            providerDialect = if (explicitBaseUrl.isNotBlank() && explicitBaseUrl != unified.baseUrl) {
+                OnlineProviderDialect.AUTO
+            } else {
+                unified.providerDialect
+            },
+        )
+    }
+
     fun userPromptOverride(mode: VoiceMode): String = when (mode) {
         VoiceMode.WHISPER_RAW -> userPromptWhisperRaw
         VoiceMode.GEMMA_POLISH_FORMAL -> userPromptPolishFormal
         VoiceMode.GEMMA_SCREENSHOT_CORRECTION -> userPromptScreenshotCorrection
         VoiceMode.GEMMA_SCREENSHOT_INSTRUCTION -> userPromptScreenshotInstruction
         VoiceMode.GEMMA_SCREENSHOT_REBUTTAL -> userPromptRebuttal
+        // Custom petals never expose a saved user prompt: the ASR transcript or the audio is the
+        // user message, and the slot's system prompt carries the instructions.
+        VoiceMode.CUSTOM_POLISH -> ""
     }
 
     fun withUserPromptOverride(mode: VoiceMode, prompt: String): ImeSettings = when (mode) {
@@ -271,6 +361,7 @@ data class ImeSettings(
         VoiceMode.GEMMA_SCREENSHOT_CORRECTION -> copy(userPromptScreenshotCorrection = prompt)
         VoiceMode.GEMMA_SCREENSHOT_INSTRUCTION -> copy(userPromptScreenshotInstruction = prompt)
         VoiceMode.GEMMA_SCREENSHOT_REBUTTAL -> copy(userPromptRebuttal = prompt)
+        VoiceMode.CUSTOM_POLISH -> this
     }
 }
 
@@ -367,6 +458,26 @@ class ImeSettingsStore(private val appFilesDir: File) {
                     ),
                 )
             }.filterValues { !it.isEmpty },
+            customPolishEnabled = props.getProperty("customPolishEnabled", "false").toBoolean(),
+            customPolishCount = (props.getProperty("customPolishCount")?.toIntOrNull() ?: 0)
+                .coerceIn(0, CustomPolishSlot.MAX_SLOTS),
+            customPolishSlots = List(CustomPolishSlot.MAX_SLOTS) { index ->
+                CustomPolishSlot(
+                    name = CustomPolishSlot.sanitizeName(
+                        props.getProperty("customPolish${index}Name", CustomPolishSlot.DEFAULT_NAME),
+                    ),
+                    systemPrompt = props.getProperty("customPolish${index}SystemPrompt", ""),
+                    customModelEnabled = props.getProperty(
+                        "customPolish${index}CustomModelEnabled",
+                    )?.toBooleanStrictOrNull() ?: (
+                        props.getProperty("customPolish${index}BaseUrl", "").isNotBlank() ||
+                            props.getProperty("customPolish${index}ModelName", "").isNotBlank()
+                        ),
+                    baseUrl = props.getProperty("customPolish${index}BaseUrl", ""),
+                    apiKey = props.getProperty("customPolish${index}ApiKey", ""),
+                    modelName = props.getProperty("customPolish${index}ModelName", ""),
+                )
+            },
             debugRequestLoggingEnabled = props.getProperty("debugRequestLoggingEnabled", "false").toBoolean(),
             stripTrailingPeriod = props.getProperty("stripTrailingPeriod", "false").toBoolean(),
             systemPromptOverride = props.getProperty("promptSystem", ""),
@@ -476,6 +587,25 @@ class ImeSettingsStore(private val appFilesDir: File) {
                     "online${profile.storageKey}ProviderDialect",
                     override.providerDialect.storageId,
                 )
+            }
+            setProperty("customPolishEnabled", settings.customPolishEnabled.toString())
+            setProperty(
+                "customPolishCount",
+                settings.customPolishCount.coerceIn(0, CustomPolishSlot.MAX_SLOTS).toString(),
+            )
+            settings.normalizedCustomPolishSlots.forEachIndexed { index, slot ->
+                setProperty(
+                    "customPolish${index}Name",
+                    CustomPolishSlot.sanitizeName(slot.name),
+                )
+                setProperty("customPolish${index}SystemPrompt", slot.systemPrompt)
+                setProperty(
+                    "customPolish${index}CustomModelEnabled",
+                    slot.customModelEnabled.toString(),
+                )
+                setProperty("customPolish${index}BaseUrl", slot.baseUrl)
+                setProperty("customPolish${index}ApiKey", slot.apiKey)
+                setProperty("customPolish${index}ModelName", slot.modelName)
             }
             setProperty("debugRequestLoggingEnabled", settings.debugRequestLoggingEnabled.toString())
             setProperty("stripTrailingPeriod", settings.stripTrailingPeriod.toString())

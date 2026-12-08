@@ -124,6 +124,139 @@ class RadialMenuGeometryTest {
     }
 
     @Test
+    fun customRingKeepsBaseSectorsAndEvenlySplitsTheOuterArc() {
+        val legacy = RadialMenuGeometry.gemmaSectorLayout(customPolishCount = 0)
+        assertEquals(5, legacy.sectors.size)
+        assertTrue(legacy.customSectors.isEmpty())
+        assertEquals(RadialMenuGeometry.GEMMA_OUTER_SECTORS, legacy.sectors.map { it.action })
+        legacy.sectors.forEach {
+            assertEquals(0.56f, it.innerRatio, 0.001f)
+            assertEquals(1f, it.outerRatio, 0.001f)
+            assertEquals(36f, it.sweepDegrees, 0.001f)
+        }
+
+        for (count in 1..4) {
+            val layout = RadialMenuGeometry.gemmaSectorLayout(
+                customPolishCount = count,
+                centerRatio = 0.56f,
+                baseRingRatio = 0.78f,
+            )
+            assertEquals(5, layout.sectors.size)
+            assertEquals(count, layout.customSectors.size)
+            assertEquals(
+                RadialMenuGeometry.GEMMA_OUTER_SECTORS.dropLast(1),
+                layout.sectors.dropLast(1).map { it.action },
+            )
+            layout.sectors.dropLast(1).forEachIndexed { index, sector ->
+                assertEquals(36f * index, sector.startDegrees, 0.001f)
+                assertEquals(36f, sector.sweepDegrees, 0.001f)
+                assertEquals(0.56f, sector.innerRatio, 0.001f)
+                assertEquals(0.78f, sector.outerRatio, 0.001f)
+            }
+
+            val cancel = layout.sectors.last()
+            assertEquals(RadialAction.CANCEL, cancel.action)
+            assertEquals(144f, cancel.startDegrees, 0.001f)
+            assertEquals(36f, cancel.sweepDegrees, 0.001f)
+            assertEquals(0.56f, cancel.innerRatio, 0.001f)
+            assertEquals(1f, cancel.outerRatio, 0.001f)
+
+            val expectedSweep = 144f / count
+            layout.customSectors.forEachIndexed { index, sector ->
+                assertEquals(
+                    RadialMenuGeometry.CUSTOM_POLISH_ACTIONS[index],
+                    sector.action,
+                )
+                assertEquals(expectedSweep * index, sector.startDegrees, 0.001f)
+                assertEquals(expectedSweep, sector.sweepDegrees, 0.001f)
+                assertEquals(0.78f, sector.innerRatio, 0.001f)
+                assertEquals(1f, sector.outerRatio, 0.001f)
+            }
+        }
+    }
+
+    @Test
+    fun customRingHitTestingUsesBothRadiusAndAngle() {
+        val centerRatio = 0.56f
+        val baseRingRatio = 0.78f
+
+        fun actionAt(angle: Float, ratio: Float): RadialAction {
+            val (px, py) = RadialMenuGeometry.pointOnArc(anchorX, anchorY, radius * ratio, angle)
+            return RadialMenuGeometry.evaluate(
+                anchorX = anchorX,
+                anchorY = anchorY,
+                pointerX = px,
+                pointerY = py,
+                radius = radius,
+                source = MicSource.GEMMA,
+                customPolishCount = 4,
+                centerRatio = centerRatio,
+                baseRingRatio = baseRingRatio,
+            ).action
+        }
+
+        assertEquals(RadialAction.WHISPER_TRANSCRIBE, actionAt(90f, 0.45f))
+        assertEquals(RadialAction.GEMMA_SCREENSHOT_CORRECTION, actionAt(90f, 0.67f))
+        assertEquals(RadialAction.CUSTOM_POLISH_3, actionAt(90f, 0.89f))
+        assertEquals(RadialAction.CUSTOM_POLISH_1, actionAt(10f, 0.89f))
+        assertEquals(RadialAction.CUSTOM_POLISH_4, actionAt(135f, 0.89f))
+        assertEquals(RadialAction.CANCEL, actionAt(160f, 0.67f))
+        assertEquals(RadialAction.CANCEL, actionAt(160f, 0.89f))
+        // The original petals keep their legacy angular mapping on the inner ring.
+        assertEquals(RadialAction.GEMMA_POLISH_FORMAL, actionAt(126f, 0.67f))
+        assertEquals(RadialAction.GEMMA_SCREENSHOT_REBUTTAL, actionAt(18f, 0.67f))
+    }
+
+    @Test
+    fun customCanopyGrowsOutwardWithoutMovingTheBaseRing() {
+        val density = 3f
+        val dp = { v: Float -> v * density }
+        val viewWidth = dp(380f)
+        val btnTop = dp(220f)
+
+        val legacy = RadialMenuGeometry.resolveCanopyLayout(
+            source = MicSource.GEMMA,
+            btnLeft = dp(198f),
+            btnTop = btnTop,
+            btnRight = dp(310f),
+            viewWidth = viewWidth,
+            panelExpandProgress = 0f,
+            density = density,
+            customPolishCount = 0,
+        )
+        val custom = RadialMenuGeometry.resolveCanopyLayout(
+            source = MicSource.GEMMA,
+            btnLeft = dp(198f),
+            btnTop = btnTop,
+            btnRight = dp(310f),
+            viewWidth = viewWidth,
+            panelExpandProgress = 0f,
+            density = density,
+            customPolishCount = 4,
+        )
+
+        assertTrue(custom.canopyRadius > legacy.canopyRadius)
+        assertTrue(custom.baseRingRadius <= legacy.canopyRadius)
+        assertTrue(custom.baseRingRadius < custom.canopyRadius)
+        assertTrue(custom.ringGapPx > 0f)
+        assertEquals(
+            custom.baseRingRadius * RadialMenuGeometry.CENTER_ZONE_RATIO,
+            custom.centerRadius,
+            1f,
+        )
+        val innerThickness = custom.baseRingRadius - custom.centerRadius
+        val outerEdge = custom.canopyRadius - dp(RadialMenuGeometry.OUTER_EDGE_INSET_DP)
+        val outerThickness = outerEdge - (custom.baseRingRadius + custom.ringGapPx)
+        assertEquals(
+            RadialMenuGeometry.CUSTOM_OUTER_THICKNESS_RATIO,
+            outerThickness / innerThickness,
+            0.05f,
+        )
+        assertTrue(custom.domeCx - custom.canopyRadius >= dp(10f) - 0.5f)
+        assertTrue(custom.domeCx + custom.canopyRadius <= viewWidth - dp(10f) + 0.5f)
+    }
+
+    @Test
     fun draggingBelowTheAnchorKeepsTheDefaultInsteadOfFormalPolish() {
         // The AI mic button is tall, so the finger spends most of its start position below the
         // anchor. No sector label is under it there; the gesture must stay on the default action
@@ -347,5 +480,94 @@ class RadialMenuGeometryTest {
             bottomGracePx = dp(12f),
         )
         assertEquals(RadialAction.CANCEL, whisperEval.action)
+    }
+
+    @Test
+    fun downwardTrayMatchesButtonWidthAndAdaptsStackingToAvailableHeight() {
+        val density = 3f
+        val dp = { v: Float -> v * density }
+        val btnLeft = dp(198f)
+        val btnRight = dp(310f)
+        val btnBottom = dp(200f)
+
+        val empty = RadialMenuGeometry.resolveTrayLayout(
+            actions = emptyList(),
+            btnLeft = btnLeft,
+            btnRight = btnRight,
+            btnBottom = btnBottom,
+            maxBottom = btnBottom + dp(100f),
+            density = density,
+        )
+        assertEquals(0f, empty.bottomExtensionPx, 0.001f)
+        assertTrue(empty.chips.isEmpty())
+
+        val single = RadialMenuGeometry.resolveTrayLayout(
+            actions = listOf(DragAppAction.UNLOAD_WHISPER),
+            btnLeft = btnLeft,
+            btnRight = btnRight,
+            btnBottom = btnBottom,
+            maxBottom = btnBottom + dp(44f),
+            density = density,
+        )
+        assertEquals(1, single.chips.size)
+        assertTrue(single.bottomExtensionPx <= dp(44f) + 0.1f)
+        assertTrue(single.chips[0].left >= btnLeft && single.chips[0].right <= btnRight)
+        assertEquals(
+            null,
+            RadialMenuGeometry.selectTrayAction(single, (btnLeft + btnRight) * 0.5f, single.activationY - 1f),
+        )
+        assertEquals(
+            DragAppAction.UNLOAD_WHISPER,
+            RadialMenuGeometry.selectTrayAction(single, (btnLeft + btnRight) * 0.5f, btnBottom + dp(16f)),
+        )
+
+        val compactPair = RadialMenuGeometry.resolveTrayLayout(
+            actions = listOf(DragAppAction.RELOAD_GEMMA_GPU, DragAppAction.UNLOAD_GEMMA),
+            btnLeft = btnLeft,
+            btnRight = btnRight,
+            btnBottom = btnBottom,
+            maxBottom = btnBottom + dp(44f),
+            density = density,
+        )
+        assertEquals(false, compactPair.isVerticalStack)
+        assertEquals(2, compactPair.chips.size)
+        assertTrue(compactPair.chips.all { it.left >= btnLeft && it.right <= btnRight })
+        assertEquals(
+            DragAppAction.RELOAD_GEMMA_GPU,
+            RadialMenuGeometry.selectTrayAction(compactPair, btnLeft + dp(12f), btnBottom + dp(18f)),
+        )
+        assertEquals(
+            DragAppAction.UNLOAD_GEMMA,
+            RadialMenuGeometry.selectTrayAction(compactPair, btnRight - dp(12f), btnBottom + dp(18f)),
+        )
+
+        val expandedPair = RadialMenuGeometry.resolveTrayLayout(
+            actions = listOf(DragAppAction.RELOAD_GEMMA_GPU, DragAppAction.UNLOAD_GEMMA),
+            btnLeft = btnLeft,
+            btnRight = btnRight,
+            btnBottom = btnBottom,
+            maxBottom = btnBottom + dp(220f),
+            density = density,
+        )
+        assertTrue(expandedPair.isVerticalStack)
+        assertEquals(2, expandedPair.chips.size)
+        assertTrue(expandedPair.chips.all { it.left >= btnLeft && it.right <= btnRight })
+        assertTrue(expandedPair.chips[0].bottom < expandedPair.chips[1].top)
+        assertEquals(
+            DragAppAction.RELOAD_GEMMA_GPU,
+            RadialMenuGeometry.selectTrayAction(
+                expandedPair,
+                (btnLeft + btnRight) * 0.5f,
+                (expandedPair.chips[0].top + expandedPair.chips[0].bottom) * 0.5f,
+            ),
+        )
+        assertEquals(
+            DragAppAction.UNLOAD_GEMMA,
+            RadialMenuGeometry.selectTrayAction(
+                expandedPair,
+                (btnLeft + btnRight) * 0.5f,
+                (expandedPair.chips[1].top + expandedPair.chips[1].bottom) * 0.5f,
+            ),
+        )
     }
 }

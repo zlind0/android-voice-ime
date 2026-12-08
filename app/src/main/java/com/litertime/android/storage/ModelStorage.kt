@@ -247,7 +247,7 @@ class ModelStorage(
         val dir = asrModelDir(spec.id)
         return spec.files.all { f ->
             val file = File(dir, f.fileName)
-            file.isFile && file.length() > 0L
+            file.isFile && f.matchesSize(file.length())
         }
     }
 

@@ -59,6 +59,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -105,6 +107,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -122,6 +125,8 @@ import com.litertime.android.inference.StreamListener
 import com.litertime.android.pipeline.LiteRtGemmaBackend
 import com.litertime.android.pipeline.PromptTemplates
 import com.litertime.android.pipeline.VoiceMode
+import com.litertime.android.pipeline.online.OnlineLlmApi
+import com.litertime.android.settings.CustomPolishSlot
 import com.litertime.android.settings.HandwritingInkColor
 import com.litertime.android.settings.ImeSettings
 import com.litertime.android.settings.ResolvedOnlineLlmConfig
@@ -283,6 +288,7 @@ private enum class SettingsPage(val title: String) {
     TRADITIONAL_INPUT("手写与键盘设置"),
     COLORS("色彩自定义"),
     ONLINE("在线大模型设置"),
+    CUSTOM_POLISH("自定义 AI 润色"),
     PROMPTS("提示词编辑"),
     DEBUG("AI 请求调试与回放"),
 }
@@ -594,6 +600,23 @@ private fun LiteRtImeSettingsScreen(
         }
     }
 
+    val customPolishPreview = when {
+        !settings.customPolishEnabled -> "已关闭"
+        settings.effectiveCustomPolishCount == 0 -> "已开启 · 未添加花瓣"
+        else -> buildString {
+            append("已开启 · ")
+            append(settings.effectiveCustomPolishCount)
+            append(" 个花瓣")
+            val names = settings.normalizedCustomPolishSlots
+                .take(settings.effectiveCustomPolishCount)
+                .joinToString(" / ") { CustomPolishSlot.sanitizeName(it.name) }
+            if (names.isNotBlank()) {
+                append(" · ")
+                append(names)
+            }
+        }
+    }
+
     val debugPreview = buildString {
         append(if (settings.debugRequestLoggingEnabled) "记录已开启" else "记录已关闭")
         append(" · ")
@@ -619,13 +642,15 @@ private fun LiteRtImeSettingsScreen(
                 "反驳 Prompt 已自定义"
             },
         )
-        val customizedModes = VoiceMode.entries.count { settings.userPromptOverride(it).isNotBlank() }
+        val customizedModes = VoiceMode.entries
+            .filter { it != VoiceMode.CUSTOM_POLISH }
+            .count { settings.userPromptOverride(it).isNotBlank() }
         append(" · ")
         append(
             if (customizedModes == 0) {
                 "模式 Prompt 全部默认"
             } else {
-                "模式 Prompt $customizedModes/${VoiceMode.entries.size} 已自定义"
+                "模式 Prompt $customizedModes/${VoiceMode.entries.count { it != VoiceMode.CUSTOM_POLISH }} 已自定义"
             },
         )
     }
@@ -714,6 +739,12 @@ private fun LiteRtImeSettingsScreen(
                     title = "在线大模型设置",
                     preview = onlinePreview,
                     onClick = { currentPage = SettingsPage.ONLINE },
+                )
+                SettingsHomeItem(
+                    icon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                    title = "自定义 AI 润色",
+                    preview = customPolishPreview,
+                    onClick = { currentPage = SettingsPage.CUSTOM_POLISH },
                 )
                 SettingsHomeItem(
                     icon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
@@ -1522,6 +1553,16 @@ private fun LiteRtImeSettingsScreen(
                 )
             }
 
+            // 5b. Custom AI-polish petals
+            if (currentPage == SettingsPage.CUSTOM_POLISH) {
+                CustomPolishSettingsPage(
+                    settings = settings,
+                    onUpdate = { transform ->
+                        settingsStore.update(transform).also { settings = it }
+                    },
+                )
+            }
+
             // 6. Prompt editing (system prompt + per-mode user prompts)
             if (currentPage == SettingsPage.PROMPTS) {
             SectionCard(title = "6. 提示词编辑") {
@@ -1635,7 +1676,9 @@ private fun LiteRtImeSettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                VoiceMode.entries.forEach { mode ->
+                VoiceMode.entries
+                    .filter { it != VoiceMode.CUSTOM_POLISH }
+                    .forEach { mode ->
                     val savedPrompt = settings.userPromptOverride(mode)
                     val defaultPrompt = PromptTemplates.userPromptFor(
                         mode,
@@ -2635,6 +2678,7 @@ private fun voiceModePromptLabel(mode: VoiceMode): String = when (mode) {
     VoiceMode.GEMMA_SCREENSHOT_CORRECTION -> "截屏纠错"
     VoiceMode.GEMMA_SCREENSHOT_INSTRUCTION -> "截屏并执行指令"
     VoiceMode.GEMMA_SCREENSHOT_REBUTTAL -> "截屏并反驳观点"
+    VoiceMode.CUSTOM_POLISH -> "自定义润色"
 }
 
 private fun formatLogTime(timestamp: Long): String =
@@ -2646,6 +2690,287 @@ private fun logStatusLabel(status: String): String = when (status) {
     "cancelled" -> "已取消"
     "pending" -> "未完成"
     else -> status.ifBlank { "未知" }
+}
+
+@Composable
+private fun CustomPolishSettingsPage(
+    settings: ImeSettings,
+    onUpdate: ((ImeSettings) -> ImeSettings) -> ImeSettings,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        SectionCard(title = "自定义 AI 润色") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "启用自定义润色花瓣",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "开启后 AI 麦克风的扇形会变大，原来的五个花瓣保持原位，外侧新增最多 4 个自定义润色花瓣；「取消」会延伸到最外圈。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                PastelSwitch(
+                    checked = settings.customPolishEnabled,
+                    onCheckedChange = { checked ->
+                        onUpdate { it.copy(customPolishEnabled = checked) }
+                    },
+                )
+            }
+            if (settings.customPolishEnabled) {
+                Text(
+                    text = "级联模式下用户提示词是 ASR 识别结果；关闭级联时直接把语音交给模型。System Prompt 留空使用内置默认模板。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        SectionCard(title = "花瓣数量") {
+            Text(
+                text = "外环可用角度平均分配：1 个花瓣占 144°，2 个各 72°，3 个各 48°，4 个各 36°。数量为 0 时不显示外环。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                (0..CustomPolishSlot.MAX_SLOTS).forEach { count ->
+                    PastelFilterChip(
+                        selected = settings.customPolishCount == count,
+                        onClick = {
+                            onUpdate { it.withCustomPolishCount(count) }
+                        },
+                        label = { Text(count.toString()) },
+                    )
+                }
+            }
+        }
+
+        for (index in 0 until CustomPolishSlot.MAX_SLOTS) {
+            CustomPolishSlotCard(
+                index = index,
+                slot = settings.customPolishSlot(index),
+                shown = settings.customPolishEnabled && index < settings.effectiveCustomPolishCount,
+                settings = settings,
+                onUpdate = onUpdate,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CustomPolishSlotCard(
+    index: Int,
+    slot: CustomPolishSlot,
+    shown: Boolean,
+    settings: ImeSettings,
+    onUpdate: ((ImeSettings) -> ImeSettings) -> ImeSettings,
+) {
+    val scope = rememberCoroutineScope()
+    var models by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showModelMenu by remember { mutableStateOf(false) }
+    var modelsLoading by remember { mutableStateOf(false) }
+    var modelsError by remember { mutableStateOf<String?>(null) }
+    val effective = settings.onlineConfigForCustomSlot(slot)
+    val nameLength = slot.name.codePointCount(0, slot.name.length)
+
+    fun updateSlot(transform: (CustomPolishSlot) -> CustomPolishSlot) {
+        onUpdate { current ->
+            current.withCustomPolishSlot(index, transform(current.customPolishSlot(index)))
+        }
+    }
+
+    fun fetchModels() {
+        if (effective.baseUrl.isBlank()) {
+            modelsError = "请先填写 Endpoint"
+            return
+        }
+        scope.launch {
+            modelsLoading = true
+            modelsError = null
+            runCatching { OnlineLlmApi.fetchModels(effective.baseUrl, effective.apiKey) }
+                .onSuccess { fetched ->
+                    if (fetched.isEmpty()) {
+                        modelsError = "接口没有返回可用模型"
+                    } else {
+                        models = fetched
+                        showModelMenu = true
+                    }
+                }
+                .onFailure { error ->
+                    modelsError = error.message ?: "获取模型失败"
+                }
+            modelsLoading = false
+        }
+    }
+
+    SectionCard(title = "花瓣 ${index + 1}") {
+        Text(
+            text = if (shown) "当前显示在外环" else "当前未显示（数量调大后出现）",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (shown) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+        OutlinedTextField(
+            value = slot.name,
+            onValueChange = { value ->
+                updateSlot { it.copy(name = CustomPolishSlot.truncateName(value)) }
+            },
+            label = { Text("名称") },
+            supportingText = { Text("最多 6 个汉字 · $nameLength/6") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = slot.systemPrompt,
+            onValueChange = { value ->
+                updateSlot { it.copy(systemPrompt = value) }
+            },
+            label = { Text("System Prompt") },
+            placeholder = { Text(PromptTemplates.SYSTEM_PROMPT_CUSTOM_POLISH) },
+            minLines = 3,
+            maxLines = 8,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TextButton(
+                onClick = {
+                    updateSlot {
+                        it.copy(systemPrompt = PromptTemplates.SYSTEM_PROMPT_CUSTOM_POLISH)
+                    }
+                },
+            ) {
+                Text("填入默认模板")
+            }
+            TextButton(
+                enabled = slot.systemPrompt.isNotBlank(),
+                onClick = { updateSlot { it.copy(systemPrompt = "") } },
+            ) {
+                Text("恢复默认")
+            }
+        }
+
+        PastelDivider()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("自定义模型", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = if (slot.customModelEnabled) {
+                        "该花瓣使用下面的 Endpoint / API Key / Model；留空字段沿用统一配置。"
+                    } else {
+                        "关闭时跟随全局在线开关，未开启在线则使用本地 Gemma 4。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            PastelSwitch(
+                checked = slot.customModelEnabled,
+                onCheckedChange = { checked ->
+                    updateSlot { it.copy(customModelEnabled = checked) }
+                },
+            )
+        }
+        if (slot.customModelEnabled) {
+            OutlinedTextField(
+                value = slot.baseUrl,
+                onValueChange = { value -> updateSlot { it.copy(baseUrl = value) } },
+                label = { Text("Endpoint") },
+                placeholder = { Text(settings.onlineBaseUrl.ifBlank { "https://api.openai.com/v1" }) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = slot.apiKey,
+                onValueChange = { value -> updateSlot { it.copy(apiKey = value) } },
+                label = { Text("API Key") },
+                placeholder = { Text("留空沿用统一配置") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = slot.modelName,
+                    onValueChange = { value -> updateSlot { it.copy(modelName = value) } },
+                    label = { Text("Model") },
+                    placeholder = { Text(settings.onlineModelName.ifBlank { "例如 gpt-4o-mini" }) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Box {
+                    TextButton(
+                        enabled = !modelsLoading,
+                        onClick = { fetchModels() },
+                    ) {
+                        Text(if (modelsLoading) "获取中…" else "获取模型")
+                    }
+                    DropdownMenu(
+                        expanded = showModelMenu,
+                        onDismissRequest = { showModelMenu = false },
+                    ) {
+                        models.forEach { model ->
+                            DropdownMenuItem(
+                                text = { Text(model) },
+                                onClick = {
+                                    updateSlot { it.copy(modelName = model) }
+                                    showModelMenu = false
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            if (modelsError != null) {
+                Text(
+                    text = modelsError!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Text(
+                text = if (effective.isConfigured) {
+                    "在线：${effective.baseUrl} · ${effective.modelName}"
+                } else {
+                    "自定义模型尚未配置：请填写 Endpoint 与 Model"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Text(
+                text = if (settings.onlineLlmPreferred && effective.isConfigured) {
+                    "跟随全局在线：${effective.modelName}"
+                } else {
+                    "使用本地 Gemma 4"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }
 
 @Composable

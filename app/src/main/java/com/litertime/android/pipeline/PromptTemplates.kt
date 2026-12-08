@@ -14,6 +14,13 @@ object PromptTemplates {
 """.trimIndent()
 
     /**
+     * Built-in default system prompt for every custom AI-polish petal. It is the same
+     * "emotionless ASR polishing engine" contract as the cascade prompt, exposed separately so
+     * the settings UI can show and reset it per slot.
+     */
+    val SYSTEM_PROMPT_CUSTOM_POLISH: String = SYSTEM_PROMPT_CASCADE_VOICE_IME
+
+    /**
      * Dedicated system prompt for the screenshot instruction mode. In this mode the user message
      * is exactly the ASR transcript (the spoken command), optionally followed by a screenshot, so
      * all instruction-following semantics live here instead of being duplicated in the user prompt.
@@ -39,6 +46,7 @@ object PromptTemplates {
         VoiceMode.WHISPER_RAW,
         VoiceMode.GEMMA_POLISH_FORMAL,
         VoiceMode.GEMMA_SCREENSHOT_CORRECTION,
+        VoiceMode.CUSTOM_POLISH,
         -> null
     }
 
@@ -92,6 +100,8 @@ object PromptTemplates {
             "请结合附带的当前屏幕截图理解上下文，并严格按照语音中的指令直接生成可输入到当前输入框的文本结果，不要输出多余说明。如果用户没有要求，大约输出50-100字。\n"
         VoiceMode.GEMMA_SCREENSHOT_REBUTTAL ->
             "请结合这段语音中用户表达的立场或论据，针对当前屏幕截图中的主要观点，用犀利、针针见血、毒辣、凶狠、尖锐、祖安的语言写一段反驳。直接输出反驳正文。\n"
+        VoiceMode.CUSTOM_POLISH ->
+            "请按系统提示词处理这段语音，直接输出最终文本。\n"
     }
 
     /**
@@ -109,5 +119,7 @@ object PromptTemplates {
             "以下文字是语音指令的识别结果，可能含同音字、断句或标点错误。请结合附带的当前屏幕截图理解上下文，严格按照指令直接生成可输入到当前输入框的文本结果，不要输出多余说明。如果用户没有要求，大约输出50-100字。\n"
         VoiceMode.GEMMA_SCREENSHOT_REBUTTAL ->
             "请针对当前屏幕截图中的主要观点，用犀利、针针见血、凶狠、尖锐、祖安的语言写一段反驳。如果识别文本中给出了用户的立场或论据，请融入反驳，但不要复述识别文本；如果识别文本为空，就直接反驳图中最主要的观点。直接输出反驳正文。\n"
+        VoiceMode.CUSTOM_POLISH ->
+            "以下文字来自语音识别，可能含同音字、断句或标点错误。请按系统提示词处理，直接输出最终文本。\n"
     }
 }

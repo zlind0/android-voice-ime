@@ -116,7 +116,7 @@ class PromptTemplatesTest {
             ),
         )
         assertTrue(PromptTemplates.SYSTEM_PROMPT_SCREENSHOT_REBUTTAL.contains("反驳"))
-        assertTrue(PromptTemplates.SYSTEM_PROMPT_SCREENSHOT_REBUTTAL.contains("50 到 100 字"))
+        assertTrue(PromptTemplates.SYSTEM_PROMPT_SCREENSHOT_REBUTTAL.contains("20-50字"))
 
         // The transcript is the user prompt in this mode, and an empty transcript is valid:
         // the fallback template still asks for a rebuttal of the main on-screen claim.

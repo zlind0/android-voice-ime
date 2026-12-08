@@ -112,7 +112,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
     }
 
     // Geometry constants
-    val radialTopSpacePx = dp(184f).toInt()
+    val radialTopSpacePx: Int
+        get() = dp(if (customPolishCount > 0) 224f else 184f).toInt()
     private val collapsedTopPaddingPx = dp(12f)
     private val expandedTopPaddingPx = dp(8f)
     private val collapsedMicHeightPx = dp(104f)
@@ -142,6 +143,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
     private var gemmaLoadedWithGpu: Boolean = false
     private var inferencePid: Int = 0
     private var onlineCloudVisible: Boolean = false
+    private var customPolishCount: Int = 0
+    private var customPolishNames: List<String> = emptyList()
 
     // Generation status banner
     private var statusMessage: String = ""
@@ -162,11 +165,12 @@ class VoiceImeOverlayView @JvmOverloads constructor(
     private var closingSource: MicSource? = null
     private var closingCanopyLayout: StreamlinedCanopyLayout? = null
     private var closingAction: RadialAction = RadialAction.NONE
+    private var closingTrayLayout: StreamlinedTrayLayout = StreamlinedTrayLayout(0f, 0f, false, emptyList())
+    private var closingSelectedTrayAction: DragAppAction? = null
     private var cancelBlend: Float = 0f
     private var cancelBlendAnimator: ValueAnimator? = null
 
-    private var trayActions: List<DragAppAction> = emptyList()
-    private var trayChips: List<Pair<DragAppAction, RectF>> = emptyList()
+    private var activeTrayLayout: StreamlinedTrayLayout = StreamlinedTrayLayout(0f, 0f, false, emptyList())
     private var selectedTrayAction: DragAppAction? = null
     private var isTrayTargeted: Boolean = false
 
@@ -392,22 +396,6 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         color = PastelPalette.ROSE_DANGER
         style = Paint.Style.FILL
     }
-    private val chipBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = PastelPalette.SURFACE_CHIP_IDLE
-        style = Paint.Style.FILL
-    }
-    private val chipSelectedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = PastelPalette.SKY_BLUE
-        style = Paint.Style.FILL
-    }
-    private val chipDangerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = PastelPalette.ROSE_DANGER
-        style = Paint.Style.FILL
-    }
-    private val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = PastelPalette.PILL_BG
-        style = Paint.Style.FILL
-    }
     private val pillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = PastelPalette.TEXT_PRIMARY
         textSize = sp(12f)
@@ -472,10 +460,6 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         cancelTextPaint.color = PastelPalette.INK_ON_ROSE
         chipTextPaint.color = PastelPalette.TEXT_PRIMARY
         stopBannerBtnPaint.color = PastelPalette.ROSE_DANGER
-        chipBgPaint.color = PastelPalette.SURFACE_CHIP_IDLE
-        chipSelectedPaint.color = PastelPalette.SKY_BLUE
-        chipDangerPaint.color = PastelPalette.ROSE_DANGER
-        pillBgPaint.color = PastelPalette.PILL_BG
         pillTextPaint.color = PastelPalette.TEXT_PRIMARY
         memoryTextPaint.color = PastelPalette.TEXT_MUTED
         invalidate()
@@ -763,6 +747,20 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         invalidate()
     }
 
+    /**
+     * Applies the custom AI-polish configuration. [names] contains exactly the petals that should
+     * be rendered in the outer ring, in right-to-left order; an empty list disables the ring.
+     */
+    fun updateCustomPolish(names: List<String>) {
+        val next = names.take(4).map { it.ifBlank { "默认" } }
+        if (next == customPolishNames) return
+        customPolishNames = next
+        customPolishCount = next.size
+        requestLayout()
+        invalidate()
+        onRadialOverlayInvalidate?.invoke()
+    }
+
     fun updateStatusBanner(message: String, cancellable: Boolean) {
         val hadBanner = statusMessage.isNotEmpty()
         val hasBanner = message.isNotEmpty()
@@ -800,7 +798,6 @@ class VoiceImeOverlayView @JvmOverloads constructor(
     /** Drawn by the top-most sibling overlay layer inside [ImeRootContainerView]. */
     fun drawRadialOverlay(canvas: Canvas) {
         if (isRadialExpanded && activeSource != null) {
-            drawTrayTargets(canvas)
             activeCanopyLayout?.let { layout ->
                 drawStreamlinedVoiceButton(canvas, activeSource!!, layout, isClosing = false)
             }
@@ -1184,54 +1181,46 @@ class VoiceImeOverlayView @JvmOverloads constructor(
             gemmaLoadedWithGpu = gemmaLoadedWithGpu,
         )
 
-    private fun micRowBottom(): Float = whisperBtnRect.bottom
+    /** Short label drawn inside a petal. Custom petals use their configured name. */
+    private fun sectorLabel(action: RadialAction): String = when (action) {
+        RadialAction.GEMMA_SCREENSHOT_REBUTTAL -> "反驳"
+        RadialAction.GEMMA_SCREENSHOT_INSTRUCTION -> "指令"
+        RadialAction.GEMMA_SCREENSHOT_CORRECTION -> "截屏"
+        RadialAction.GEMMA_POLISH_FORMAL -> "正式"
+        RadialAction.CANCEL -> "取消"
+        else -> {
+            val index = RadialMenuGeometry.customPolishIndex(action)
+            customPolishNames.getOrNull(index)?.takeIf { it.isNotBlank() } ?: "默认"
+        }
+    }
 
-    private fun trayActivationY(): Float =
-        (trayChips.firstOrNull()?.second?.top ?: (micRowBottom() + dp(4f))) - dp(2f)
+    private fun isDangerTrayAction(action: DragAppAction): Boolean =
+        action == DragAppAction.UNLOAD_WHISPER || action == DragAppAction.UNLOAD_GEMMA
+
+    private fun trayActivationY(): Float = activeTrayLayout.activationY
 
     private fun prepareTray(source: MicSource) {
-        trayActions = dragActionsFor(source)
-        trayChips = emptyList()
         selectedTrayAction = null
         isTrayTargeted = false
-        layoutTrayChips(trayActions)
+        val btnRect = if (source == MicSource.WHISPER) whisperBtnRect else gemmaBtnRect
+        activeTrayLayout = RadialMenuGeometry.resolveTrayLayout(
+            actions = dragActionsFor(source),
+            btnLeft = btnRect.left,
+            btnRight = btnRect.right,
+            btnBottom = btnRect.bottom,
+            maxBottom = barCardRect.bottom - safeBottomInsetPx - dp(4f),
+            density = density,
+        )
     }
 
     private fun clearTray() {
         isTrayTargeted = false
         selectedTrayAction = null
-        trayActions = emptyList()
-        trayChips = emptyList()
+        activeTrayLayout = StreamlinedTrayLayout(0f, 0f, false, emptyList())
     }
 
-    private fun layoutTrayChips(actions: List<DragAppAction>) {
-        trayChips = emptyList()
-        if (actions.isEmpty() || width <= 0) return
-        val left = safeLeftInsetPx + barPaddingHPx
-        val right = (width - safeRightInsetPx - barPaddingHPx).coerceAtLeast(left + dp(120f))
-        val chipTop = micRowBottom() + dp(4f)
-        val maxBottom = barCardRect.bottom - safeBottomInsetPx - dp(2f)
-        val chipBottom = (chipTop + dp(40f)).coerceAtMost(maxBottom)
-        if (chipBottom - chipTop < dp(16f)) return
-        val gap = dp(6f)
-        val available = (right - left).coerceAtLeast(dp(1f))
-        val chipWidth = (available - gap * (actions.size - 1)) / actions.size
-        if (chipWidth <= 0f) return
-        var x = left
-        val chips = mutableListOf<Pair<DragAppAction, RectF>>()
-        actions.forEachIndexed { index, action ->
-            val chipRight = if (index == actions.lastIndex) right else x + chipWidth
-            chips += action to RectF(x, chipTop, chipRight, chipBottom)
-            x = chipRight + gap
-        }
-        trayChips = chips
-    }
-
-    private fun selectTrayActionAt(x: Float, y: Float): DragAppAction? {
-        if (trayChips.isEmpty()) return null
-        if (y < trayChips.first().second.top - dp(2f)) return null
-        return trayChips.minByOrNull { abs(it.second.centerX() - x) }?.first
-    }
+    private fun selectTrayActionAt(x: Float, y: Float): DragAppAction? =
+        RadialMenuGeometry.selectTrayAction(activeTrayLayout, x, y)
 
     private fun trayHint(action: DragAppAction): String = when (action) {
         DragAppAction.UNLOAD_WHISPER -> "松手卸载 Whisper"
@@ -1240,49 +1229,42 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         DragAppAction.LOAD_GEMMA_GPU -> "松手用 GPU 加载 Gemma 4"
     }
 
-    private fun drawTrayTargets(canvas: Canvas) {
-        if (trayChips.isEmpty()) return
-        for ((action, rect) in trayChips) {
-            val isDanger = action == DragAppAction.UNLOAD_WHISPER || action == DragAppAction.UNLOAD_GEMMA
-            val selected = action == selectedTrayAction
-            val background = when {
-                !selected -> chipBgPaint
-                isDanger -> chipDangerPaint
-                else -> chipSelectedPaint
-            }
-            chipTextPaint.color = when {
-                !selected -> PastelPalette.TEXT_PRIMARY
-                isDanger -> PastelPalette.INK_ON_ROSE
-                else -> PastelPalette.INK_ON_PASTEL
-            }
-            canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, background)
-            val previousTextSize = chipTextPaint.textSize
-            val maxTextWidth = rect.width() - dp(12f)
-            val textWidth = chipTextPaint.measureText(action.label)
-            if (maxTextWidth > 0f && textWidth > maxTextWidth) {
-                chipTextPaint.textSize = previousTextSize * (maxTextWidth / textWidth)
-            }
+    private fun drawTrayChipLabel(canvas: Canvas, rect: RectF, label: String) {
+        val baseSize = sp(11.5f)
+        val maxW = (rect.width() - dp(10f)).coerceAtLeast(dp(12f))
+        chipTextPaint.textSize = baseSize
+        val singleWidth = chipTextPaint.measureText(label)
+        if (singleWidth <= maxW) {
             val cy = rect.centerY() - (chipTextPaint.descent() + chipTextPaint.ascent()) / 2f
-            canvas.drawText(action.label, rect.centerX(), cy, chipTextPaint)
-            chipTextPaint.textSize = previousTextSize
+            canvas.drawText(label, rect.centerX(), cy, chipTextPaint)
+            chipTextPaint.textSize = baseSize
+            return
         }
 
-        val selected = selectedTrayAction
-        if (isTrayTargeted && selected != null) {
-            val hintText = trayHint(selected)
-            val pillWidth = pillTextPaint.measureText(hintText) + dp(28f)
-            val centerX = pointerX.coerceIn(pillWidth / 2f + dp(8f), width - pillWidth / 2f - dp(8f))
-            val pillBottom = (trayChips.first().second.top - dp(6f)).coerceAtLeast(dp(34f))
-            scratchRect.set(
-                centerX - pillWidth / 2f,
-                pillBottom - dp(28f),
-                centerX + pillWidth / 2f,
-                pillBottom,
-            )
-            canvas.drawRoundRect(scratchRect, dp(14f), dp(14f), pillBgPaint)
-            val textY = scratchRect.centerY() - (pillTextPaint.descent() + pillTextPaint.ascent()) / 2f
-            canvas.drawText(hintText, centerX, textY, pillTextPaint)
+        val spaceIdx = label.indexOf(' ')
+        if (spaceIdx > 0 && rect.height() >= dp(28f)) {
+            val line1 = label.substring(0, spaceIdx)
+            val line2 = label.substring(spaceIdx + 1)
+            val maxLineW = maxOf(chipTextPaint.measureText(line1), chipTextPaint.measureText(line2))
+            if (maxLineW > maxW) {
+                chipTextPaint.textSize = baseSize * (maxW / maxLineW)
+            }
+            val fm = chipTextPaint.fontMetrics
+            val lineHeight = fm.descent - fm.ascent
+            val lineGap = dp(1f)
+            val blockHeight = lineHeight * 2f + lineGap
+            val firstBaseline = rect.centerY() - blockHeight * 0.5f - fm.ascent
+            val secondBaseline = firstBaseline + lineHeight + lineGap
+            canvas.drawText(line1, rect.centerX(), firstBaseline, chipTextPaint)
+            canvas.drawText(line2, rect.centerX(), secondBaseline, chipTextPaint)
+            chipTextPaint.textSize = baseSize
+            return
         }
+
+        chipTextPaint.textSize = baseSize * (maxW / singleWidth)
+        val cy = rect.centerY() - (chipTextPaint.descent() + chipTextPaint.ascent()) / 2f
+        canvas.drawText(label, rect.centerX(), cy, chipTextPaint)
+        chipTextPaint.textSize = baseSize
     }
 
     private fun computeCanopyLayout(source: MicSource): StreamlinedCanopyLayout {
@@ -1295,6 +1277,7 @@ class VoiceImeOverlayView @JvmOverloads constructor(
             viewWidth = width.toFloat(),
             panelExpandProgress = panelExpandProgress,
             density = density,
+            customPolishCount = customPolishCount,
         )
     }
 
@@ -1310,6 +1293,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         val t = expandProgress.coerceAtLeast(0f)
         val clampedT = t.coerceIn(0f, 1f)
         val activeAction = if (isClosing) closingAction else currentAction
+        val trayLayout = if (isClosing) closingTrayLayout else activeTrayLayout
+        val activeTraySelection = if (isClosing) closingSelectedTrayAction else selectedTrayAction
         val isLoaded = if (source == MicSource.WHISPER) whisperLoaded else gemmaLoaded
 
         val baseColor = when {
@@ -1317,18 +1302,22 @@ class VoiceImeOverlayView @JvmOverloads constructor(
             source == MicSource.GEMMA && gemmaLoaded -> PastelPalette.PINK_LIGHT
             else -> blendArgb(PastelPalette.SURFACE_MIC_INACTIVE, PastelPalette.SURFACE_POPUP, clampedT)
         }
-        var bodyColor = blendArgb(
+        val bodyColor = blendArgb(
             baseColor,
             PastelPalette.SURFACE_BACKSPACE_PRESSED,
             (cancelBlend * 0.92f).coerceIn(0f, 1f),
         )
-        if (!isClosing && isTrayTargeted) {
-            bodyColor = blendArgb(bodyColor, PastelPalette.BG_CANVAS, 0.22f)
-        }
         val bodyInk = contrastingInk(bodyColor)
         val isLightBody = relativeLuminance(bodyColor) > 0.48f
 
-        buildStreamlinedButtonPath(btnRect, micRadius, layout, t, megaButtonPath)
+        buildStreamlinedButtonPath(
+            btnRect = btnRect,
+            cornerR = micRadius,
+            layout = layout,
+            bottomExtensionPx = trayLayout.bottomExtensionPx,
+            t = t,
+            outPath = megaButtonPath,
+        )
 
         megaBodyPaint.color = bodyColor
         val shadowAlpha = (0x44 * clampedT).roundToInt().coerceIn(0, 0x44)
@@ -1347,16 +1336,19 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         val curCx = lerp(btnRect.centerX(), layout.domeCx, clampedT)
         val curCy = lerp(btnRect.top + micRadius, layout.domeCy, t)
         val curR = lerp(micRadius, layout.canopyRadius, t).coerceAtLeast(micRadius)
-        val baseOuterR = (curR - dp(8f)).coerceAtLeast(dp(16f))
-        val baseInnerR = (curR * RadialMenuGeometry.CENTER_ZONE_RATIO).coerceAtMost(baseOuterR - dp(12f))
+        val layoutCenterRatio = (layout.centerRadius / layout.canopyRadius).coerceIn(0.1f, 1f)
+        val layoutBaseRingRatio = (layout.baseRingRadius / layout.canopyRadius)
+            .coerceIn(layoutCenterRatio, 1f)
+        val baseOuterR = (curR - dp(RadialMenuGeometry.OUTER_EDGE_INSET_DP)).coerceAtLeast(dp(16f))
+        val baseInnerR = (curR * layoutCenterRatio).coerceAtMost(baseOuterR - dp(12f))
         val petalAlpha = ((t - 0.25f) / 0.65f).coerceIn(0f, 1f)
         val trayDim = if (!isClosing && isTrayTargeted) 0.45f else 1f
 
         canvas.save()
         canvas.clipPath(megaButtonPath)
 
-        // Clipped soft radial touch spotlight following the finger without covering labels.
-        if (!isClosing && !isTrayTargeted && t > 0.2f) {
+        // Clipped soft radial touch spotlight following the finger across upper & lower zones.
+        if (!isClosing && t > 0.2f) {
             val clampedPointerX = pointerX.coerceIn(0f, width.toFloat().coerceAtLeast(1f))
             val clampedPointerY = pointerY.coerceIn(0f, height.toFloat().coerceAtLeast(1f))
             val glowR = dp(48f)
@@ -1398,27 +1390,57 @@ class VoiceImeOverlayView @JvmOverloads constructor(
                 canvas.drawPath(petalPath, petalFillPaint)
                 drawPetalLabel(canvas, curCx, curCy, (innerR + outerR) * 0.5f, 90f, "取消")
             } else {
-                val sectorLabels = listOf("反驳", "指令", "截屏", "正式", "取消")
-                val gapDeg = 3.2f
-                for (index in 0 until RadialMenuGeometry.SECTOR_COUNT) {
-                    val sectorAction = RadialMenuGeometry.GEMMA_OUTER_SECTORS[index]
-                    val selected = !isClosing && !isTrayTargeted && RadialMenuGeometry.sectorIndex(activeAction) == index
-                    val outerR = if (selected) baseOuterR + dp(2.5f) else baseOuterR
-                    val innerR = if (selected) (baseInnerR - dp(1f)).coerceAtLeast(dp(8f)) else baseInnerR
-                    val startAngle = RadialMenuGeometry.sectorCanvasStartAngle(index) + gapDeg * 0.5f
-                    val sweepAngle = RadialMenuGeometry.SECTOR_SWEEP_DEG - gapDeg
+                val sectorLayout = RadialMenuGeometry.gemmaSectorLayout(
+                    customPolishCount = customPolishCount,
+                    centerRatio = layoutCenterRatio,
+                    baseRingRatio = layoutBaseRingRatio,
+                )
+                val hasCustomRing = sectorLayout.customSectors.isNotEmpty()
+                val ringGap = if (hasCustomRing && layout.canopyRadius > 0f) {
+                    layout.ringGapPx * (curR / layout.canopyRadius)
+                } else {
+                    0f
+                }
+
+                fun drawGemmaSector(sector: GemmaSector) {
+                    val selected = !isClosing && !isTrayTargeted && activeAction == sector.action
+                    val isCustomRing = sector.action in RadialMenuGeometry.CUSTOM_POLISH_ACTIONS
+                    val isExtendedCancel = sector.action == RadialAction.CANCEL && hasCustomRing
+                    val innerR = if (isCustomRing) {
+                        (curR * layoutBaseRingRatio + ringGap)
+                            .coerceAtMost(baseOuterR - dp(6f))
+                    } else {
+                        curR * layoutCenterRatio
+                    }
+                    val outerR = when {
+                        isCustomRing || isExtendedCancel -> baseOuterR
+                        hasCustomRing -> curR * layoutBaseRingRatio
+                        else -> baseOuterR
+                    }
+                    val drawInnerR = if (selected) {
+                        (innerR - dp(1f)).coerceAtLeast(dp(6f))
+                    } else {
+                        innerR
+                    }
+                    val drawOuterR = if (selected) outerR + dp(2.5f) else outerR
+                    val gapDeg = minOf(
+                        RadialMenuGeometry.SECTOR_GAP_DEG,
+                        sector.sweepDegrees * 0.18f,
+                    )
+                    val startAngle = RadialMenuGeometry.sectorCanvasStartAngle(sector) + gapDeg * 0.5f
+                    val sweepAngle = sector.sweepDegrees - gapDeg
                     buildRoundedArcPetalPath(
                         cx = curCx,
                         cy = curCy,
-                        innerR = innerR,
-                        outerR = outerR,
+                        innerR = drawInnerR,
+                        outerR = drawOuterR,
                         startAngleDeg = startAngle,
                         sweepAngleDeg = sweepAngle,
-                        cornerR = dp(11f),
+                        cornerR = dp(11f).coerceAtMost((drawOuterR - drawInnerR) * 0.42f),
                         outPath = petalPath,
                     )
                     when {
-                        selected && sectorAction == RadialAction.CANCEL -> {
+                        selected && sector.action == RadialAction.CANCEL -> {
                             petalFillPaint.color = withAlpha(PastelPalette.ROSE_DANGER, (0xFF * petalAlpha).roundToInt())
                             petalTextPaint.color = withAlpha(PastelPalette.INK_ON_ROSE, (0xFF * petalAlpha).roundToInt())
                         }
@@ -1437,15 +1459,25 @@ class VoiceImeOverlayView @JvmOverloads constructor(
                         }
                     }
                     canvas.drawPath(petalPath, petalFillPaint)
+                    val midR = (drawInnerR + drawOuterR) * 0.5f
+                    val chord = 2f * midR *
+                        sin((sector.sweepDegrees * PI / 360.0)).toFloat()
+                    canvas.save()
+                    canvas.clipPath(petalPath)
                     drawPetalLabel(
                         canvas = canvas,
                         cx = curCx,
                         cy = curCy,
-                        radius = (innerR + outerR) * 0.5f,
-                        angleDeg = RadialMenuGeometry.sectorMidAngle(index),
-                        text = sectorLabels[index],
+                        radius = midR,
+                        angleDeg = RadialMenuGeometry.sectorMidAngle(sector),
+                        text = sectorLabel(sector.action),
+                        maxWidthPx = chord * 0.82f,
                     )
+                    canvas.restore()
                 }
+
+                sectorLayout.sectors.forEach { drawGemmaSector(it) }
+                sectorLayout.customSectors.forEach { drawGemmaSector(it) }
             }
 
             // Default-mode caption in the upper-center heart below the petals.
@@ -1457,6 +1489,50 @@ class VoiceImeOverlayView @JvmOverloads constructor(
             val captionY = curCy - baseInnerR * 0.42f
             val captionBaseline = captionY - (centerCaptionPaint.descent() + centerCaptionPaint.ascent()) / 2f
             canvas.drawText(caption, curCx, captionBaseline, centerCaptionPaint)
+        }
+
+        // Recessed downward model-management pills inside the button-width bottom extension.
+        if (petalAlpha > 0.01f && trayLayout.chips.isNotEmpty()) {
+            val lowerDim = if (!isClosing && !isTrayTargeted &&
+                activeAction != RadialMenuGeometry.centerActionFor(source)
+            ) {
+                0.55f
+            } else {
+                1f
+            }
+            for (chip in trayLayout.chips) {
+                scratchRect.set(chip.left, chip.top, chip.right, chip.bottom)
+                val chipCorner = (micRadius - dp(6f))
+                    .coerceAtLeast(dp(10f))
+                    .coerceAtMost(scratchRect.height() * 0.5f)
+                val isSelected = if (isClosing) {
+                    chip.action == activeTraySelection
+                } else {
+                    isTrayTargeted && chip.action == activeTraySelection
+                }
+                val isDanger = isDangerTrayAction(chip.action)
+                when {
+                    isSelected && isDanger -> {
+                        petalFillPaint.color = withAlpha(PastelPalette.ROSE_DANGER, (0xFF * petalAlpha).roundToInt())
+                        chipTextPaint.color = withAlpha(PastelPalette.INK_ON_ROSE, (0xFF * petalAlpha).roundToInt())
+                    }
+                    isSelected && isLightBody -> {
+                        petalFillPaint.color = withAlpha(PastelPalette.BG_CANVAS, (0xFF * petalAlpha).roundToInt())
+                        chipTextPaint.color = withAlpha(PastelPalette.TEXT_PRIMARY, (0xFF * petalAlpha).roundToInt())
+                    }
+                    isSelected -> {
+                        petalFillPaint.color = withAlpha(PastelPalette.SKY_BLUE, (0xFF * petalAlpha).roundToInt())
+                        chipTextPaint.color = withAlpha(PastelPalette.INK_ON_PASTEL, (0xFF * petalAlpha).roundToInt())
+                    }
+                    else -> {
+                        val idleAlpha = if (isLightBody) 0x18 else 0x14
+                        petalFillPaint.color = withAlpha(bodyInk, (idleAlpha * petalAlpha * lowerDim).roundToInt())
+                        chipTextPaint.color = withAlpha(bodyInk, (0xDC * petalAlpha * lowerDim).roundToInt())
+                    }
+                }
+                canvas.drawRoundRect(scratchRect, chipCorner, chipCorner, petalFillPaint)
+                drawTrayChipLabel(canvas, scratchRect, chip.action.label)
+            }
         }
 
         // Voice amplitude ripples & mic glyph anchored inside the lower-center heart.
@@ -1503,20 +1579,34 @@ class VoiceImeOverlayView @JvmOverloads constructor(
 
         canvas.restore()
 
-        // Floating hint pill cleanly positioned above the arched canopy.
-        if (!isClosing && !isTrayTargeted && t > 0.35f) {
-            val hintText = when (activeAction) {
-                RadialAction.CANCEL -> "松手取消本次语音"
-                RadialAction.WHISPER_TRANSCRIBE -> if (source == MicSource.GEMMA) {
-                    "正在聆听 · 普通纠错"
-                } else {
-                    "正在聆听 · Whisper 原样输出"
+        // Unified floating hint pill cleanly positioned above the arched canopy.
+        val targetedTray = if (isTrayTargeted) selectedTrayAction else null
+        if (!isClosing && t > 0.35f && (!isTrayTargeted || targetedTray != null)) {
+            val hintText: String
+            val isDangerPill: Boolean
+            if (targetedTray != null) {
+                hintText = trayHint(targetedTray)
+                isDangerPill = isDangerTrayAction(targetedTray)
+            } else {
+                hintText = when (activeAction) {
+                    RadialAction.CANCEL -> "取消"
+                    RadialAction.WHISPER_TRANSCRIBE -> if (source == MicSource.GEMMA) {
+                        "普通纠错"
+                    } else {
+                        "转换为文字"
+                    }
+                    RadialAction.GEMMA_POLISH_FORMAL -> "润色为正式书面语"
+                    RadialAction.GEMMA_SCREENSHOT_CORRECTION -> "结合截屏纠正识别"
+                    RadialAction.GEMMA_SCREENSHOT_INSTRUCTION -> "结合截屏执行指令"
+                    RadialAction.GEMMA_SCREENSHOT_REBUTTAL -> " 犀利反驳图中观点"
+                    RadialAction.CUSTOM_POLISH_1,
+                    RadialAction.CUSTOM_POLISH_2,
+                    RadialAction.CUSTOM_POLISH_3,
+                    RadialAction.CUSTOM_POLISH_4,
+                    -> "「${sectorLabel(activeAction)}」润色"
+                    RadialAction.NONE -> "正在聆听..."
                 }
-                RadialAction.GEMMA_POLISH_FORMAL -> "正在聆听 · 润色为正式书面语"
-                RadialAction.GEMMA_SCREENSHOT_CORRECTION -> "正在聆听 · 结合截屏纠正识别"
-                RadialAction.GEMMA_SCREENSHOT_INSTRUCTION -> "正在聆听 · 结合截屏执行指令"
-                RadialAction.GEMMA_SCREENSHOT_REBUTTAL -> "正在聆听 · 犀利反驳图中观点"
-                RadialAction.NONE -> "正在聆听..."
+                isDangerPill = activeAction == RadialAction.CANCEL
             }
             val pillAlpha = ((t - 0.35f) / 0.45f).coerceIn(0f, 1f)
             val pillWidth = hintPillTextPaint.measureText(hintText) + dp(28f)
@@ -1528,13 +1618,12 @@ class VoiceImeOverlayView @JvmOverloads constructor(
                 pillCenterX + pillWidth / 2f,
                 pillBottom,
             )
-            val isCancelPill = activeAction == RadialAction.CANCEL
             hintPillPaint.color = withAlpha(
-                if (isCancelPill) PastelPalette.ROSE_DANGER else PastelPalette.PILL_BG,
-                ((if (isCancelPill) 0xFF else 0xEE) * pillAlpha).roundToInt(),
+                if (isDangerPill) PastelPalette.ROSE_DANGER else PastelPalette.PILL_BG,
+                ((if (isDangerPill) 0xFF else 0xEE) * pillAlpha).roundToInt(),
             )
             hintPillTextPaint.color = withAlpha(
-                if (isCancelPill) PastelPalette.INK_ON_ROSE else PastelPalette.TEXT_PRIMARY,
+                if (isDangerPill) PastelPalette.INK_ON_ROSE else PastelPalette.TEXT_PRIMARY,
                 (0xFF * pillAlpha).roundToInt(),
             )
             canvas.drawRoundRect(scratchRect, dp(14f), dp(14f), hintPillPaint)
@@ -1545,12 +1634,14 @@ class VoiceImeOverlayView @JvmOverloads constructor(
 
     /**
      * Traces a C1-continuous closed silhouette from the pressed mic button's rounded rectangle
-     * (`t = 0`) up into the arched streamlined mega-button (`t = 1`).
+     * (`t = 0`) up into the arched streamlined mega-button (`t = 1`), optionally extending
+     * downward at the exact width of [btnRect] to house model residency pills.
      */
     private fun buildStreamlinedButtonPath(
         btnRect: RectF,
         cornerR: Float,
         layout: StreamlinedCanopyLayout,
+        bottomExtensionPx: Float,
         t: Float,
         outPath: Path,
     ) {
@@ -1565,15 +1656,20 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         val curCy = lerp(btnRect.top + r, layout.domeCy, t)
         val curFlatHalfW = lerp(baseFlatHalfW, 0f, flatBlend)
         val curArchR = lerp(r, layout.canopyRadius, t).coerceAtLeast(r)
-        val stemY = btnRect.bottom - r
-        val dy = (stemY - curCy).coerceAtLeast(0f)
+        val curBottom = btnRect.bottom + bottomExtensionPx * flatBlend
+        val waistBottomY = btnRect.bottom - r
+        val bottomArcTopY = curBottom - r
+        val dy = (waistBottomY - curCy).coerceAtLeast(0f)
         val leftShoulderX = curCx - curFlatHalfW - curArchR
         val rightShoulderX = curCx + curFlatHalfW + curArchR
 
-        outPath.moveTo(btnRect.left, stemY)
+        outPath.moveTo(btnRect.left, bottomArcTopY)
+        if (bottomArcTopY > waistBottomY + 0.5f) {
+            outPath.lineTo(btnRect.left, waistBottomY)
+        }
         outPath.cubicTo(
             btnRect.left,
-            stemY - dy * 0.56f,
+            waistBottomY - dy * 0.56f,
             leftShoulderX,
             curCy + dy * 0.62f,
             leftShoulderX,
@@ -1606,24 +1702,27 @@ class VoiceImeOverlayView @JvmOverloads constructor(
             rightShoulderX,
             curCy + dy * 0.62f,
             btnRect.right,
-            stemY - dy * 0.56f,
+            waistBottomY - dy * 0.56f,
             btnRect.right,
-            stemY,
+            waistBottomY,
         )
+        if (bottomArcTopY > waistBottomY + 0.5f) {
+            outPath.lineTo(btnRect.right, bottomArcTopY)
+        }
 
         petalScratchRect.set(
             btnRect.right - r * 2f,
-            btnRect.bottom - r * 2f,
+            curBottom - r * 2f,
             btnRect.right,
-            btnRect.bottom,
+            curBottom,
         )
         outPath.arcTo(petalScratchRect, 0f, 90f, false)
-        outPath.lineTo(btnRect.left + r, btnRect.bottom)
+        outPath.lineTo(btnRect.left + r, curBottom)
         petalScratchRect.set(
             btnRect.left,
-            btnRect.bottom - r * 2f,
+            curBottom - r * 2f,
             btnRect.left + r * 2f,
-            btnRect.bottom,
+            curBottom,
         )
         outPath.arcTo(petalScratchRect, 90f, 90f, false)
         outPath.close()
@@ -1698,10 +1797,17 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         radius: Float,
         angleDeg: Float,
         text: String,
+        maxWidthPx: Float = Float.MAX_VALUE,
     ) {
         val (x, y) = RadialMenuGeometry.pointOnArc(cx, cy, radius, angleDeg)
+        val baseSize = sp(12.5f)
+        val measured = petalTextPaint.measureText(text)
+        if (maxWidthPx > 0f && measured > maxWidthPx) {
+            petalTextPaint.textSize = (baseSize * (maxWidthPx / measured)).coerceAtLeast(sp(8f))
+        }
         val textY = y - (petalTextPaint.descent() + petalTextPaint.ascent()) / 2f
         canvas.drawText(text, x, textY, petalTextPaint)
+        petalTextPaint.textSize = baseSize
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1770,9 +1876,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
                     val src = activeSource!!
                     pointerX = x
                     pointerY = y
-                    if (pointerY > trayActivationY() && trayActions.isNotEmpty()) {
+                    if (pointerY > trayActivationY() && activeTrayLayout.chips.isNotEmpty()) {
                         isTrayTargeted = true
-                        animateCancelBlend(0f)
                         val picked = selectTrayActionAt(x, y)
                         if (picked != selectedTrayAction) {
                             selectedTrayAction = picked
@@ -1780,6 +1885,7 @@ class VoiceImeOverlayView @JvmOverloads constructor(
                                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             }
                         }
+                        animateCancelBlend(if (picked != null && isDangerTrayAction(picked)) 1f else 0f)
                         onRadialOverlayInvalidate?.invoke()
                         invalidate()
                         return true
@@ -1796,12 +1902,20 @@ class VoiceImeOverlayView @JvmOverloads constructor(
                         radius = activeCanopyRadius,
                         source = src,
                         bottomGracePx = dp(12f),
+                        customPolishCount = customPolishCount,
+                        centerRatio = activeCanopyLayout?.let {
+                            (it.centerRadius / it.canopyRadius).coerceIn(0.1f, 1f)
+                        } ?: RadialMenuGeometry.CENTER_ZONE_RATIO,
+                        baseRingRatio = activeCanopyLayout?.let {
+                            (it.baseRingRadius / it.canopyRadius)
+                                .coerceIn(RadialMenuGeometry.CENTER_ZONE_RATIO, 1f)
+                        } ?: 1f,
                     )
                     if (eval.action != currentAction) {
                         currentAction = eval.action
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        animateCancelBlend(if (eval.action == RadialAction.CANCEL) 1f else 0f)
                     }
+                    animateCancelBlend(if (eval.action == RadialAction.CANCEL) 1f else 0f)
                     onRadialOverlayInvalidate?.invoke()
                     invalidate()
                     return true
@@ -1905,6 +2019,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         cancelBlendAnimator?.cancel()
         closingSource = null
         closingCanopyLayout = null
+        closingTrayLayout = StreamlinedTrayLayout(0f, 0f, false, emptyList())
+        closingSelectedTrayAction = null
         super.onDetachedFromWindow()
     }
 
@@ -1933,6 +2049,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         closingSource = null
         closingCanopyLayout = null
         closingAction = RadialAction.NONE
+        closingTrayLayout = StreamlinedTrayLayout(0f, 0f, false, emptyList())
+        closingSelectedTrayAction = null
         cancelBlend = 0f
 
         activeSource = source
@@ -1967,6 +2085,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
         val src = activeSource
         val layout = activeCanopyLayout
         val finalAction = currentAction
+        val trayLayoutSnapshot = activeTrayLayout
+        val traySelectionSnapshot = if (isTrayTargeted) selectedTrayAction else null
         val startProgress = expandProgress
 
         isRadialExpanded = false
@@ -1983,6 +2103,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
             closingSource = src
             closingCanopyLayout = layout
             closingAction = finalAction
+            closingTrayLayout = trayLayoutSnapshot
+            closingSelectedTrayAction = traySelectionSnapshot
             radialAnimator = ValueAnimator.ofFloat(startProgress, 0f).apply {
                 duration = 135L
                 interpolator = PathInterpolator(0.4f, 0f, 0.2f, 1f)
@@ -1996,6 +2118,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
                         closingSource = null
                         closingCanopyLayout = null
                         closingAction = RadialAction.NONE
+                        closingTrayLayout = StreamlinedTrayLayout(0f, 0f, false, emptyList())
+                        closingSelectedTrayAction = null
                         expandProgress = 0f
                         cancelBlend = 0f
                         onRadialOverlayInvalidate?.invoke()
@@ -2006,6 +2130,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
                         closingSource = null
                         closingCanopyLayout = null
                         closingAction = RadialAction.NONE
+                        closingTrayLayout = StreamlinedTrayLayout(0f, 0f, false, emptyList())
+                        closingSelectedTrayAction = null
                         expandProgress = 0f
                         cancelBlend = 0f
                     }
@@ -2016,6 +2142,8 @@ class VoiceImeOverlayView @JvmOverloads constructor(
             closingSource = null
             closingCanopyLayout = null
             closingAction = RadialAction.NONE
+            closingTrayLayout = StreamlinedTrayLayout(0f, 0f, false, emptyList())
+            closingSelectedTrayAction = null
             expandProgress = 0f
             cancelBlend = 0f
             onRadialOverlayInvalidate?.invoke()

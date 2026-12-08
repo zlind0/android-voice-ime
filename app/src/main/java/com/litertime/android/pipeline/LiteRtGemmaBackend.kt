@@ -195,8 +195,12 @@ class LiteRtGemmaBackend(
             val contents = withContext(Dispatchers.IO) {
                 val list = mutableListOf<Content>()
 
-                // 1) Mode instruction first.
-                list.add(Content.Text(PromptTemplates.resolveUserPrompt(request.mode, request.userPrompt)))
+                // 1) Mode instruction first. Custom polish in direct mode has no text instruction:
+                // the slot's system prompt already carries everything and the audio follows.
+                val modePrompt = PromptTemplates.resolveUserPrompt(request.mode, request.userPrompt)
+                if (modePrompt.isNotBlank()) {
+                    list.add(Content.Text(modePrompt))
+                }
 
                 // 2) Optional screenshot: label + image.
                 val shotFile = request.screenshotFile
