@@ -11,6 +11,10 @@
 #include <numeric>
 #include <vector>
 
+#if defined(HCCR_NCNN_OPENMP)
+#include <omp.h>
+#endif
+
 #include "net.h"
 #include "datareader.h"
 #include "preprocess.h"
@@ -38,6 +42,14 @@ Java_com_litertime_android_handwriting_HCCRRecognizer_nativeInit(
         JNIEnv* env, jclass, jobject assets, jstring param, jstring bin) {
     AAssetManager* manager = AAssetManager_fromJava(env, assets);
     if (!manager) return 0;
+#if defined(HCCR_NCNN_OPENMP)
+    // CPU affinity discovery can abort the IME process on some Android devices.
+    // Apply this once before NCNN loads the model and starts its first parallel region.
+    static const bool openmpConfigured = [] {
+        kmp_set_defaults("KMP_AFFINITY=disabled");
+        return true;
+    }();
+#endif
     auto session = std::make_unique<Session>();
     session->net.opt.use_vulkan_compute = false;
     session->net.opt.num_threads = 4;

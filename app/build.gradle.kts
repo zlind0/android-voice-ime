@@ -215,6 +215,7 @@ android {
         // unused icon classes to the dex, and R8 removes them automatically.
         // Obfuscation stays off (proguard-debug.pro) so stack traces stay readable.
         debug {
+            applicationIdSuffix = ".debug"
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

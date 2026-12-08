@@ -18,6 +18,9 @@ add_library(hccr_jni SHARED
     ${CMAKE_CURRENT_LIST_DIR}/preprocess.c
 )
 target_include_directories(hccr_jni PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+if(NCNN_OPENMP)
+    target_compile_definitions(hccr_jni PRIVATE HCCR_NCNN_OPENMP)
+endif()
 target_link_libraries(hccr_jni
     PRIVATE
         ncnn
